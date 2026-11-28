@@ -20,6 +20,11 @@ RECEIPT = '.workbench-installed.json'
 EXEC_LOCK = ROOT / 'executors.lock.json'
 FULL_RECEIPT = '.workbench-full-profile.json'
 PENDING = '.workbench-full-pending'
+PRE_HARNESS_LAUNCHER = 'c2cfc3bb94f143bb5cb469e93d047527f5d6f6c27e02cc50ce1c6ba43960f70b'
+PRE_HARNESS_PACK_INPUTS = {
+    'plugin-pack/catalog.json': 'a1bf5b295128f25e0532e026324682b5f2fdc93d7fa1741b3bba8a1e5cadecbb',
+    'plugin-pack/files.sha256.json': 'e8f148d0ff408523f8f66357c487fcf3148f4b870042eb6d3a490ee495d77a75',
+}
 # Conservative unattended policy for these exact locked complete source trees, not a grant.
 PROFILE_HOLDBACK = {n: 'native community scan: caution; not admitted unattended'
                     for n in ('omh', 'soul-composer', 'workflows')}
@@ -79,10 +84,14 @@ def verify_existing(dest, mode, executors=False, *, full=False, preparing=False)
             'different Workbench lock or relocated installation; choose a new prefix')
     require(data.get('mode') == mode, 'different installation mode; choose a new prefix')
     require(data.get('full_profile', False) is full, 'different profile selection; choose a new prefix')
+    legacy = False
+    wb = dest / 'workbench'
+    if mode != 'wiki' and wb.resolve() == wb and wb.is_file():
+        legacy = hashlib.sha256(wb.read_bytes()).hexdigest() == PRE_HARNESS_LAUNCHER
     if full and not preparing:
         require(not (dest/PENDING).exists(), 'incomplete full profile; choose a new prefix')
         final = dest/FULL_RECEIPT
-        require(final == final.resolve() and final.is_file() and json.loads(final.read_text()) == full_record(dest),
+        require(final == final.resolve() and final.is_file() and json.loads(final.read_text()) == full_record(dest, legacy=legacy),
                 'missing or changed full-profile files; nothing overwritten')
     require(data.get('executors') == (sha(EXEC_LOCK) if executors else None),
             'different executor option or lock; choose a new prefix')
@@ -109,6 +118,8 @@ def verify_existing(dest, mode, executors=False, *, full=False, preparing=False)
     for path, digest in expected.items():
         obj = dest / path
         allowed = {digest}
+        if path == 'workbench':
+            allowed.add(PRE_HARNESS_LAUNCHER)
         if path == 'workbench' and not full:
             # Same base lock, pre-pack launcher: do not require migrating an existing base profile.
             allowed.add('2122f7ad59dd77d9c970f4e719fbdfedf4ac3746aef91c2a56a9b83ef6081f04')
@@ -278,6 +289,7 @@ def full_selection():
         'protected_skill_names': sorted(n for n, s in skills.items() if s.get('conflict')),
         'plugins_not_requested': sorted(PROFILE_HOLDBACK),
         'plugins_requested_without_enable': sorted(r['name'] for r in plugins if r['channel'] != 'host' and r['name'] not in PROFILE_HOLDBACK),
+        'standalone_runtimes': ['harness-runner'],
         'plugin_owned_skill_visibility': 'not verified', 'activation_verified': False,
     }
 
@@ -319,7 +331,7 @@ def plugin_blobs(directory, catalog=False):
     return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def full_record(dest):
+def full_record(dest, *, legacy=False):
     assets = runpy.run_path(str(ROOT/'skill-pack/install.py'))
     skills = assets['read_doc']()['skills']
     names = sorted(assets['selected'](skills))
@@ -343,11 +355,18 @@ def full_record(dest):
             else:
                 require(digest == plugin_blobs(dest/'plugin-pack/packages'/n), 'assembled source drift: '+n)
             plugin_hashes[n] = digest
-    return {'layout': 'profile', 'skills': names, 'plugins': plugin_hashes, 'held': PROFILE_HOLDBACK,
+    record = {'layout': 'profile', 'skills': names, 'plugins': plugin_hashes, 'held': PROFILE_HOLDBACK,
             'pm_metadata': sha(metadata),
             'inputs': {n: sha(ROOT/n) for n in ('plugin-pack/catalog.json','plugin-pack/files.sha256.json',
                        'plugin-pack/profile.defaults.json','review-skills/pins.json','skill-pack/manifest.json')},
             'selection': full_selection(), 'activation_verified': False}
+    if legacy:
+        record['selection'].pop('standalone_runtimes', None)
+        record['inputs'].update(PRE_HARNESS_PACK_INPUTS)
+    else:
+        hashes = runpy.run_path(str(ROOT/'plugin-pack/install.py'))['check_harness_runtime'](dest/'plugin-pack/harness-runner')
+        record['standalone_runtimes'] = {'harness-runner': hashes}
+    return record
 
 
 def pack_command(group, args, env, cwd):
@@ -365,6 +384,7 @@ def finish_full(dest, env):
 
 
 def install(dest, tree, mb, wiki, wiki_python, bins, env, ui, executors=False, *, full=False):
+    env['WORKBENCH_INSTALL_PHASE'] = '1'
     dest.mkdir(mode=0o700)
     if full:
         (dest/PENDING).touch(exist_ok=False)
@@ -392,6 +412,8 @@ def install(dest, tree, mb, wiki, wiki_python, bins, env, ui, executors=False, *
         store = dest/'plugin-pack'
         store.mkdir()
         pack['runtimes'](dest, store)
+        pack['install_harness_dependencies'](dest, env, bins['uv'])
+        pack['install_harness_runtime'](dest, store)
     wiki_root = dest / 'profile/llm-wiki'
     for args in [('init',), ('index', '--lexical-only')]:
         run([dest / 'llm-wiki', *args, '--root', wiki_root], env, dest / 'home')

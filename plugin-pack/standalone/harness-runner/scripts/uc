@@ -1,0 +1,10 @@
+#!/bin/bash
+# `uc` inside a harness step (harness-runner REQ-021): ask/note/send land as kanban comments on the step's task,
+# fail fails the step, `uc mcp` is the same as an MCP server. The runner copies this file alone into a private
+# per-step bin dir on the harness PATH and sets HR_UC_PYTHON and HR_UC_BRIDGE (harnessrunner/uc.py).
+set -euo pipefail
+if [[ -z "${HR_UC_PYTHON:-}" || -z "${HR_UC_BRIDGE:-}" ]]; then
+  echo "uc: not inside a harness step (HR_UC_PYTHON or HR_UC_BRIDGE unset)" >&2
+  exit 1
+fi
+exec "$HR_UC_PYTHON" -I "$HR_UC_BRIDGE" "$@"

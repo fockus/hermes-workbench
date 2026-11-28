@@ -6,10 +6,33 @@ if [ -e "$root/.workbench-full-pending" ]; then
   printf '%s\n' 'Incomplete full-profile installation; use a fresh prefix.' >&2
   exit 1
 fi
-if [ -x "$root/tool-bin/node" ]; then
-  set -- HERMES_TUI_DIR="$root/tui" HERMES_NODE="$root/tool-bin/node" "$root/venv/bin/hermes" "$@"
+if [ "${1:-}" = harnessrunner ]; then
+  shift
+  runtime="$root/plugin-pack/harness-runner"
+  if [ ! -f "$runtime/harnessrunner/standalone.py" ]; then
+    printf '%s\n' 'Install Harnessrunner from the Workbench checkout: python3.14 -IB plugin-pack/install.py install-runtime harness-runner --prefix "$WB".' >&2
+    exit 1
+  fi
+  if [ -f "$root/.workbench-full-profile.json" ]; then
+    mb_root="$root/plugin-pack/runtime/memory-bank"
+  else
+    mb_root="$root/memory-bank"
+  fi
+  set -- HERMES_DISABLE_LAZY_INSTALLS=1 MB_SKILLS_ROOT="$mb_root" PI_CODING_AGENT_DIR="$root/home/.pi/agent" \
+    PYTHONPATH="$runtime" PYTHONSAFEPATH=1 "$root/venv/bin/python" -IB -c \
+    'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("harnessrunner.standalone", run_name="__main__", alter_sys=True)' "$runtime" "$@"
 else
-  set -- "$root/venv/bin/hermes" "$@"
+  if [ "${1:-}" = --help ] && [ -f "$root/plugin-pack/harness-runner/harnessrunner/standalone.py" ]; then
+    printf '%s\n' 'Workbench standalone command: workbench harnessrunner --help'
+  fi
+  if [ -x "$root/tool-bin/node" ]; then
+    set -- HERMES_TUI_DIR="$root/tui" HERMES_NODE="$root/tool-bin/node" "$root/venv/bin/hermes" "$@"
+  else
+    set -- "$root/venv/bin/hermes" "$@"
+  fi
+fi
+if [ "${WORKBENCH_INSTALL_PHASE:-}" = 1 ]; then
+  set -- HERMES_DISABLE_LAZY_INSTALLS=1 "$@"
 fi
 exec /usr/bin/env -i PYTHONDONTWRITEBYTECODE=1 \
   PATH="$root/venv/bin:$root/tool-bin:/usr/bin:/bin" \

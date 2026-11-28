@@ -37,6 +37,63 @@ pack run --                       # запустить именно этот п�
 
 Установщик возьмёт внешние пакеты из GitHub, а локальные исходники соберёт в собственные детерминированные Git-репозитории под `$WB/plugin-pack/packages`. Полный результат передаётся в `hermes plugins install … --ref <sha> --no-enable --no-deps`. Для каталожных пакетов сохраняется штатная идентичность каталога. При расхождении receipt, отказе admission, удалении записи из каталога или конфликте зависимостей результат **не считается установкой**. Нет `--force`, принятия предупреждений, выдачи tool override или прямого копирования в `profile/plugins`. `install all` перечисляет отказы и возвращает ненулевой код; уже принятые пакеты сохраняются. При сомнениях не включайте их и не ослабляйте защиту. `enable` может запросить отдельное согласие штатного PM на зависимость. `status` сравнивает целевые флаги/присутствие, а не доказывает идентичность произвольно изменённых файлов установленного плагина.
 
+## Автономный Harnessrunner
+
+Поставляется автоматически с `--full-profile`. Для базового или TUI-профиля **этого выпуска** вызовите `pack install-runtime harness-runner`. Установка сверяет файлы в `$WB/plugin-pack/harness-runner` и ставит в venv пять закреплённых зависимостей валидатора JSON Schema из lock Hermes. Состав из 92 регистраций Hermes действует отдельно. Pi запускается по вашей команде `start`.
+
+В Workbench прежнего выпуска сохранены штатные команды. Для Harnessrunner создайте новый prefix с нужными параметрами `install.py`. Если передать прежний prefix в `install-runtime`, установщик выведет команду для того же режима установки.
+
+Понадобится Pi Workbench 1.6.1. Выберите доверенные исполняемые файлы Pi и Node в `$WB/tool-bin` под именами `pi` и `node`. TUI уже добавляет Node. Настройте отдельный агент-профиль Pi и провайдер явно. Например, для OAuth OpenAI в новом профиле:
+
+```sh
+umask 077
+PI_PROFILE="$WB/home/.pi/agent"
+MB_RUNTIME="$WB/memory-bank"
+if [ -f "$WB/.workbench-full-profile.json" ]; then
+  MB_RUNTIME="$WB/plugin-pack/runtime/memory-bank"
+fi
+mkdir -p "$PI_PROFILE/skills" "$WB/profile/harness"
+ln -s "$MB_RUNTIME" "$PI_PROFILE/skills/memory-bank"
+(set -C; cat > "$WB/profile/harness/pi.yaml" <<'YAML'
+oauth_allowlist: [openai]
+paid_api_allowlist: []
+fallback_chain: []
+YAML
+)
+/usr/bin/env -i HOME="$WB/home" PI_CODING_AGENT_DIR="$PI_PROFILE" \
+  PATH="$WB/tool-bin:/usr/bin:/bin" "$WB/tool-bin/pi" auth login openai
+```
+
+Для примера ниже укажите модель, которую ваш аккаунт показывает для провайдера `openai`. Команда создаёт отдельное задание для текущего рабочего каталога и передаёт ему банк профиля. При `start` выбранная модель получает указанный `prompt`.
+
+```sh
+MODEL="openai/gpt-6.2-sol"
+TASK_ID=$(python3.14 -IB - "$WB" "$MODEL" <<'PY'
+import json
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+profile = Path(sys.argv[1]).resolve() / "profile"
+task_id = "sample-" + uuid4().hex
+spec = dict(
+    task_id=task_id, role="executor", harness="pi", model=sys.argv[2],
+    effort="low", prompt="Reply with READY.", agent_type=None, output_schema=None,
+    step_file=str(profile / (task_id + ".md")), cwd=str(Path.cwd()),
+    mb_path=str(profile / ".memory-bank"), read_only=True, idle_timeout=60,
+    hard_timeout=120, session_id=None, lane="standalone", risk="low",
+)
+(profile / (task_id + ".json")).write_text(json.dumps(spec), encoding="utf-8")
+print(task_id)
+PY
+)
+"$WB/workbench" harnessrunner start --spec "$WB/profile/$TASK_ID.json"
+REQUEST_ID=$(python3.14 -IB -c 'from uuid import uuid4; print(uuid4().hex)')
+"$WB/workbench" harnessrunner state --task-id "$TASK_ID" --request-id "$REQUEST_ID"
+```
+
+Сохраните `$WB` и `$TASK_ID` для следующего клиента. Запуск асинхронный. Пока Pi готовится, повторяйте только `state` с новым `REQUEST_ID`. После завершения смотрите `$WB/profile/harness/ledger.jsonl` и журнал соответствующего задания в `$WB/profile/harness/runs/`. Ограничения подключения и исполнения применяются в профиле Workbench. Задание выполняется с правами вашей учётной записи ОС.
+
 ## Что настраивается отдельно
 
 - **CodeMode** — исходный Monty + типизированный Hermes SDK, не compute CLI. Общий режим `optin`. Установщик не применяет необязательный патч к старой базе и не запускает eval или модели. Если нужны `only`/session tool filters, сначала установите совместимость этих API с pin хоста. Не переносите `.deps` с чужой машины.

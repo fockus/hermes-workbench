@@ -1,0 +1,33 @@
+# Plugin default profile for Pi (flags and events: harnessrunner/SPIKE.md). Pi is the only harness
+# that may run on a paid API key, and only for providers on paid_api_allowlist.
+# Layered under $HERMES_HOME/harness/pi.yaml and <project>/.hermes/harness/pi.yaml:
+# dicts merge, lists are replaced, null removes a key.
+binary: pi
+help_pages:
+  pi: ["--help"]
+capabilities:
+  run:
+    page: pi
+    flags: ["--mode", "--provider", "--model", "--session-id", "--session", "--tools", "--extension"]
+  prompt_append:
+    page: pi
+    flags: ["--append-system-prompt"]
+  effort:
+    page: pi
+    flags: ["--thinking"]
+    fallback: harness-default
+models:                     # alias -> provider/id
+  kimi: moonshotai/kimi-k2
+  glm: zai/glm-4.6
+efforts:                    # level -> --thinking
+  low: low
+  medium: medium
+  high: high
+  xhigh: xhigh
+  max: max
+limits:                     # Pi passes provider texts through; add provider-specific patterns in a layer
+  usage: ["(?i)usage limit", "(?i)quota exceeded"]
+  rate: ["\\b429\\b", "(?i)rate.?limit"]
+  reset: ["(?i)resets? (?:at|in) (?P<reset>[^.]+)"]
+paid_api_allowlist: []      # providers allowed on a paid API key
+fallback_chain: []

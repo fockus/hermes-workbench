@@ -1,0 +1,1 @@
+Harnessrunner standalone runtime, from the Hermes extension by fockus. Publication of the selected source files in Hermes Workbench is authorized by the author. The MIT license of the Workbench packaging does not cover these source files. No new open-source license has been assigned to them. Dependencies retain their own terms.

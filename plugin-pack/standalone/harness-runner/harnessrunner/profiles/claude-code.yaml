@@ -1,0 +1,36 @@
+# Plugin default profile for Claude Code (flags and messages: harnessrunner/SPIKE.md).
+# Layered under $HERMES_HOME/harness/claude-code.yaml and <project>/.hermes/harness/claude-code.yaml:
+# dicts merge, lists are replaced, null removes a key.
+binary: claude
+help_pages:                 # page -> arguments that print it
+  claude: ["--help"]
+capabilities:               # flags each capability needs on its help page; no fallback = harness disabled
+  run:
+    page: claude
+    flags: ["-p", "--output-format", "--input-format", "--verbose", "--resume", "--session-id", "--model",
+            "--permission-mode", "--settings"]
+  prompt_append:
+    page: claude
+    flags: ["--append-system-prompt"]
+  effort:
+    page: claude
+    flags: ["--effort"]
+    fallback: harness-default    # run without --effort
+  json_schema:
+    page: claude
+    flags: ["--json-schema"]
+    fallback: prompt             # schema in the prompt, answer still validated
+models:                     # alias -> model id; other names are passed as ids
+  opus: claude-opus-5-5
+  haiku: claude-haiku-5-5
+efforts:                    # level -> --effort value; a missing level uses the nearest higher one
+  low: low
+  medium: medium
+  high: high
+  xhigh: xhigh
+  max: max
+limits:                     # regexes on the error text of a failed run
+  usage: ["You[’']ve hit your [^·]*limit"]
+  rate: ["Request rejected \\(429\\)"]
+  reset: ["· resets (?P<reset>.+)$"]
+fallback_chain: []          # "<harness>:<model>" tried in order on a usage limit

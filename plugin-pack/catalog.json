@@ -1749,6 +1749,16 @@
         "state": "registered-count-1",
         "installed_by_pack": false
       }
+    ],
+    "standalone-runtime": [
+      {
+        "name": "harness-runner",
+        "version": "0.1.0",
+        "path": "standalone/harness-runner",
+        "command": "workbench harnessrunner",
+        "requirements": "Pinned Workbench Hermes and Memory Bank, operator supplied Pi Workbench 1.6.1, Node and an isolated Pi account profile.",
+        "license": "owner-authored; no new license granted"
+      }
     ]
   },
   "source_provenance": {
@@ -1815,6 +1825,53 @@
         "team_guard.py",
         "scripts/mb-rules.sh",
         "rules/RULES.md"
+      ]
+    },
+    "harness-runner": {
+      "commit": "f53fa758cb6660c828e39c7a76f988a6f52be3ef",
+      "source_directory": "harnessrunner",
+      "tree": "23d86cccb6a6bb255d4128e1ebd2c36eb11a117b",
+      "additional_source_blobs": {
+        "scripts/uc": "388078868e19933fdfa886dde252d3ba3d55eebd"
+      },
+      "exports": [
+        "harnessrunner/__init__.py",
+        "harnessrunner/_yaml.py",
+        "harnessrunner/adapters/__init__.py",
+        "harnessrunner/adapters/claude.py",
+        "harnessrunner/adapters/codex.py",
+        "harnessrunner/adapters/pi.py",
+        "harnessrunner/api.py",
+        "harnessrunner/auth.py",
+        "harnessrunner/backstop.py",
+        "harnessrunner/fallback.py",
+        "harnessrunner/guard.py",
+        "harnessrunner/guard/pi-guard.ts",
+        "harnessrunner/hostgit.py",
+        "harnessrunner/limits.py",
+        "harnessrunner/live.py",
+        "harnessrunner/mb.py",
+        "harnessrunner/observe.py",
+        "harnessrunner/outcome.py",
+        "harnessrunner/ownership.py",
+        "harnessrunner/pi-uc.ts",
+        "harnessrunner/prepare.py",
+        "harnessrunner/process.py",
+        "harnessrunner/process_exit.py",
+        "harnessrunner/profiles.py",
+        "harnessrunner/profiles/claude-code.yaml",
+        "harnessrunner/profiles/codex.yaml",
+        "harnessrunner/profiles/pi.yaml",
+        "harnessrunner/runner.py",
+        "harnessrunner/schema.py",
+        "harnessrunner/stale.py",
+        "harnessrunner/standalone.py",
+        "harnessrunner/standalone_wire.py",
+        "harnessrunner/store.py",
+        "harnessrunner/tools.py",
+        "harnessrunner/uc.py",
+        "harnessrunner/ucbridge.py",
+        "scripts/uc"
       ]
     }
   }

@@ -55,7 +55,7 @@ def verify():
         "inventory count/uniqueness differs",
     )
     need(CAT["host"]["commit"] == BASE["LOCK"]["commit"], "different host lock")
-    for directory in ("sources", "services", "base-overlays", "notices"):
+    for directory in ("sources", "services", "base-overlays", "notices", "standalone"):
         files = {
             p.relative_to(HERE).as_posix()
             for p in (HERE / directory).rglob("*")
@@ -109,17 +109,32 @@ def safe(p):
     return p
 
 
-def context(prefix, layout, *, installing=False):
+def context(prefix, layout, *, installing=False, standalone=False):
     p = BASE["target"](prefix, None)
     safe(Path(prefix).expanduser().absolute())
     rec = safe(p / BASE["RECEIPT"])
     data = json.loads(rec.read_text())
     need(data["mode"] in ("base", "tui"), "install Workbench base or tui first")
     integrated = data.get('full_profile', False)
-    layout = layout or ('integrated' if integrated else 'pack')
+    layout = layout or ('integrated' if integrated else ('base' if standalone else 'pack'))
     need((layout == 'integrated') == integrated, 'different receipt layout; choose the matching profile')
     BASE["verify_existing"](p, data["mode"], bool(data.get("executors")), full=integrated,
                             preparing=installing and (p / BASE['PENDING']).is_file())
+    if standalone and sha(p / "workbench") != sha(HERE.parent / "workbench"):
+        flags = []
+        if data.get('full_profile'):
+            flags.append('--full-profile')
+        if data.get('mode') == 'tui':
+            flags.append('--with-tui')
+        if data.get('executors'):
+            flags.append('--with-executors')
+        suffix = (' ' + ' '.join(flags)) if flags else ''
+        raise ValueError(
+            'The existing prefix uses a pre-harness launcher. '
+            'Select a fresh prefix independently, then run:\n'
+            f'python3.14 -IB install.py --prefix "$NEW_WB"{suffix}\n'
+            f'python3.14 -IB plugin-pack/install.py install-runtime harness-runner --prefix "$NEW_WB"'
+        )
     for rel in (
         "source",
         "tool-bin",
@@ -150,6 +165,8 @@ def context(prefix, layout, *, installing=False):
         WORKBENCH_MB_RUNTIME=str(shared / "runtime/memory-bank"),
         HERMES_NO_UPDATE_CHECK="1",
     )
+    if installing:
+        env['HERMES_DISABLE_LAZY_INSTALLS'] = '1'
     if (p / "tool-bin/node").is_file():
         env.update(HERMES_NODE=str(p / "tool-bin/node"), HERMES_TUI_DIR=str(p / "tui"))
     head = run(
@@ -272,6 +289,62 @@ def assemble(r, p, shared, env, archive):
     return repo.as_uri(), rev
 
 
+HARNESS_RUNTIME = "standalone/harness-runner"
+
+
+def check_harness_runtime(root):
+    root = safe(root)
+    need(root.is_dir(), f"Harnessrunner runtime is missing: {root}")
+    expected = {
+        name.removeprefix(HARNESS_RUNTIME + "/"): digest
+        for name, digest in FILES.items()
+        if name.startswith(HARNESS_RUNTIME + "/")
+    }
+    found = {}
+    for path in root.rglob("*"):
+        need(not path.is_symlink(), f"Harnessrunner runtime contains a symlink: {path}")
+        if path.is_dir():
+            continue
+        need(path.is_file(), f"Harnessrunner runtime contains a non-file: {path}")
+        found[path.relative_to(root).as_posix()] = sha(path)
+    need(expected and found == expected, f"Harnessrunner runtime does not match locked files: {root}")
+    return found
+
+
+def install_harness_runtime(p, store):
+    source = HERE / HARNESS_RUNTIME
+    target = safe(store / "harness-runner")
+    check_harness_runtime(source)
+    if not target.exists():
+        with tempfile.TemporaryDirectory(dir=safe(p / "tmp")) as tmp:
+            staged = Path(tmp) / "harness-runner"
+            shutil.copytree(source, staged)
+            check_harness_runtime(staged)
+            try:
+                staged.rename(target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+    return check_harness_runtime(target)
+
+
+def install_harness_dependencies(p, env, uv):
+    lock = HERE / HARNESS_RUNTIME / 'requirements.lock'
+    run(
+        [uv, '--no-config', 'pip', 'install', '--python', p / 'venv/bin/python',
+         '--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', lock],
+        env=env,
+        cwd=p,
+    )
+    check = (
+        'from jsonschema.validators import validator_for\n'
+        "schema = {'type': 'object', 'properties': {'ready': {'type': 'boolean'}}, 'required': ['ready']}\n"
+        'validator_for(schema).check_schema(schema)\n'
+        "validator_for(schema)(schema).validate({'ready': True})\n"
+    )
+    run([p / 'venv/bin/python', '-IB', '-c', check], env=env, cwd=p)
+
+
 def runtimes(p, store):
     dest = safe(store / "runtime")
     need(not dest.exists(), "runtime already present: refusing replacement")
@@ -302,7 +375,7 @@ def runtimes(p, store):
 
 def config(profile, p, env):
     # Read selected state only. Do not import Hermes or a plugin to audit its enabled flag.
-    code = "import sys,json,yaml,pathlib;p=pathlib.Path(sys.argv[1]);print(json.dumps((yaml.safe_load(p.read_text()) or {}).get('plugins',{}) if p.is_file() else {}))"
+    code = "import sys,json,pathlib;from hermes_yaml import safe_load;p=pathlib.Path(sys.argv[1]);print(json.dumps((safe_load(p.read_text()) or {}).get('plugins',{}) if p.is_file() else {}))"
     return json.loads(
         run(
             [p / "venv/bin/python", "-I", "-B", "-c", code, profile / "config.yaml"],
@@ -603,6 +676,7 @@ def main():
         choices=[
             "inventory",
             "prepare-runtimes",
+            "install-runtime",
             "install",
             "enable",
             "run",
@@ -631,6 +705,16 @@ def main():
         )
         return 0
     need(a.prefix, "--prefix must identify an existing isolated Workbench")
+    if a.command == "install-runtime":
+        need(a.names == ["harness-runner"], "install-runtime requires harness-runner")
+        need(not (a.profile or a.accept_activation or a.workflows_archive), "install-runtime only accepts --prefix")
+        p, store, _, env, _ = context(a.prefix, None, standalone=True)
+        tools_env = BASE["environment"](p / "home", p / "tmp")
+        uv = BASE["tool"]("uv", "uv " + BASE["LOCK"]["uv"], tools_env, p)
+        install_harness_dependencies(p, env, uv)
+        install_harness_runtime(p, store)
+        print(f"Installed: {p / 'workbench'} harnessrunner --help")
+        return 0
     p, store, profile, env, a.profile = context(a.prefix, a.profile, installing=a.command == 'install')
     if a.command == "status":
         return status(p, profile, env)

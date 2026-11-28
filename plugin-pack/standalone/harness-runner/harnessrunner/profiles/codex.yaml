@@ -1,0 +1,30 @@
+# Plugin default profile for Codex (flags and messages: harnessrunner/SPIKE.md).
+# Layered under $HERMES_HOME/harness/codex.yaml and <project>/.hermes/harness/codex.yaml:
+# dicts merge, lists are replaced, null removes a key.
+binary: codex
+help_pages:
+  codex_exec: ["exec", "--help"]
+  codex_exec_resume: ["exec", "resume", "--help"]
+capabilities:
+  run:
+    page: codex_exec
+    flags: ["--json", "--model", "--config", "--cd", "--sandbox", "--output-last-message"]
+  resume:
+    page: codex_exec_resume
+    flags: ["--json", "--config"]
+  json_schema:
+    page: codex_exec
+    flags: ["--output-schema"]
+    fallback: prompt
+models:
+  gpt-5.6-sol: gpt-5.6-sol
+efforts:                    # level -> model_reasoning_effort; Codex has no max
+  low: low
+  medium: medium
+  high: high
+  xhigh: xhigh
+limits:
+  usage: ["You[’']ve hit your usage limit", "usage_limit_reached", "Upgrade to Plus to continue using Codex"]
+  rate: ["429 Too Many Requests", "rate_limit_exceeded"]
+  reset: ["try again at (?P<reset>[A-Z][a-z]{2} \\d{1,2}, \\d{4} \\d{1,2}:\\d{2} [AP]M)"]
+fallback_chain: []
