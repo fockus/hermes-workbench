@@ -1827,9 +1827,10 @@
       }
     },
     "llm-wiki": {
-      "commit": "c5bdf680393a429d857397d03918406c2d0260cf",
+      "commit": "99fea439401fcd079150db571a4650250a47943a",
       "source_directory": "hermes/llm-wiki",
-      "working_tree_edits": []
+      "working_tree_edits": [],
+      "notes": "Overlay carries local structural-search additions not in the pinned upstream commit: plugin/skills/work-with-wiki/scripts/{wiki_common,wiki_grep,wiki_stats}.py and the grep section of plugin/skills/work-with-wiki/SKILL.md."
     },
     "memory-bank": {
       "commit": "e62fdcf438c7ebc1f2e6de5b63791da6f26ec238",
