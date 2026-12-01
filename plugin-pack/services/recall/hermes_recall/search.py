@@ -1,6 +1,7 @@
 """Hybrid search of hermes-recall (spec Task 5; REQ-009, REQ-010, REQ-011, REQ-012; design C3).
 
-    search(indexes, *, profile, scope, query, k=8, all_scopes=False, embedder=None, reranker=None) -> Result
+    search(indexes, *, profile, scope, query, k=8, all_scopes=False, embedder=None, reranker=None,
+           source=None, since=None) -> Result
 
 ``indexes(name) -> Index`` is passed by the service (the profile's index and ``shared-wiki``); search
 opens nothing itself. ``scope`` is the request's ``{kind, project_id}``: ``folder``/``project`` with a
@@ -14,16 +15,24 @@ cosine), so the shared wiki's best chunk does not tie with the profile's best. D
 embedder, an index's ``model_id()`` differs from the embedder's, or an index with chunks has no vectors;
 ``degraded=True`` also when hits were found and none of them came from dense (the scope is not embedded yet).
 Wiki hits are expanded by one hop of wiki links (``search_graph``). ``reranker(query, fragments)``
-reorders the top 20 fused hits by its scores (REQ-012); scores stay the RRF scores.
+reorders the top 20 fused hits by its scores (REQ-012); scores stay the RRF scores (plus the recency bonus).
+
+Query-time only, nothing is indexed differently: exact-duplicate chunk texts are collapsed, keeping the
+copy of the higher-priority source (memory_bank over wiki over sessions, then the newer chunk); every
+fused score gets an additive recency bonus from the chunk's own date (half-life 14 days); ``source``
+keeps chunks of one ``sources.kind`` (``SOURCES``) and ``since`` (an ISO ``YYYY-MM-DD`` date) those dated
+on or after it, both refused with ValueError when malformed.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date
 from typing import Callable, Sequence
 
 import numpy as np
@@ -39,7 +48,12 @@ SHARED_WIKI = "shared-wiki"
 SHARED_SCOPE = "wiki:shared"
 _WORD = re.compile(r"\w+")
 _TERM = re.compile(r"[^\W_]+")  # unicode61 tokens: letters and digits; "_" separates
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 K1, B = 1.2, 0.75  # FTS5 bm25() defaults
+SOURCES = ("session", "memory_bank", "wiki")  # values of the source filter (a chunk's ``sources.kind``)
+SOURCE_PRIORITY = {"memory_bank": 0, "wiki": 1}  # exact-duplicate preference; sessions and summaries come last
+RECENCY_HALF_LIFE_DAYS = 14.0  # a chunk's recency bonus halves every two weeks
+RECENCY_WEIGHT = 0.5 / (RRF_K + 1)  # at age zero half a rank-1 channel vote: it breaks ties, not relevance
 
 Reranker = Callable[[str, list[str]], Sequence[float]]
 
@@ -70,8 +84,89 @@ def scope_set(scope: dict, all_scopes: bool) -> set[str] | None:
     return {"project:%s" % project if project else "general", SHARED_SCOPE}
 
 
+def parse_since(value: str) -> str:
+    """``value`` as a ``YYYY-MM-DD`` date string; ValueError unless it is exactly that (the request
+    boundary validates with this, so a bad filter fails before any index is read)."""
+    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+        raise ValueError("since must be an ISO date (YYYY-MM-DD), not %r" % (value,))
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise ValueError("since is not a date: %r" % (value,)) from None
+
+
+def _day(header: str) -> str | None:
+    """The chunk's own date as ``YYYY-MM-DD``: ``chunker.header`` writes ``[kind · ref · date · scope]``, so the
+    last two fields are the date and the scope and a date inside the ref never wins. None without one."""
+    try:
+        return date.fromisoformat(header.rsplit(" · ", 2)[-2]).isoformat()
+    except (ValueError, IndexError):
+        return None
+
+
+def _allows(row, source: str | None, since: str | None) -> bool:
+    """Whether a chunk row passes the source and since filters; an undated chunk never passes ``since``."""
+    if source is not None and row.kind != source:
+        return False
+    return since is None or (_day(row.header) or "") >= since
+
+
+def _recency(header: str) -> float:
+    """``0.5 ** (age_days / 14)`` in (0, 1] from the chunk's own date; 1.0 when it has none (no age, no penalty)."""
+    day = _day(header)
+    if day is None:
+        return 1.0
+    age_days = max(0.0, (time.time() - time.mktime(date.fromisoformat(day).timetuple())) / 86400.0)
+    return 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
+
+
+def _keep_key(cand: Candidate) -> tuple:
+    """Larger is better: source priority, then the newer chunk, then the higher fused score."""
+    return -SOURCE_PRIORITY.get(cand.row.kind, len(SOURCE_PRIORITY)), _day(cand.row.header) or "", cand.score
+
+
+def _dedup(cands: list[Candidate]) -> list[Candidate]:
+    """One candidate per exact chunk text, preferring the copy ``_keep_key`` ranks higher, at the position where
+    the text first ranked: the fused (and reranker) order stays, only the repeated copy goes."""
+    at: dict[str, int] = {}
+    out: list[Candidate] = []
+    for cand in cands:
+        seen = at.get(cand.row.text)
+        if seen is None:
+            at[cand.row.text] = len(out)
+            out.append(cand)
+        elif _keep_key(cand) > _keep_key(out[seen]):
+            out[seen] = cand
+    return out
+
+
+def dense_reranker(embedder) -> Reranker:
+    """A deterministic second-look reranker: the cosine between the query embedding and each top-20 fragment's
+    document embedding, both computed through the already-loaded embedder (no new model, no download). Fragments
+    are embedded in one batch per search; a zero vector scores 0.0 rather than an undefined cosine. Ties keep the
+    fused order (``sorted`` is stable), so the reranker only changes what it can separate.
+    """
+
+    def rerank(query: str, fragments: list[str]) -> list[float]:
+        if not fragments:
+            return []
+        qvec = np.asarray(embedder.embed_query(query), dtype=np.float32)
+        docs = np.asarray(embedder.embed_documents(list(fragments)), dtype=np.float32)
+        qnorm = float(np.linalg.norm(qvec)) or 1.0
+        dnorm = np.linalg.norm(docs, axis=1)
+        dnorm[dnorm == 0] = 1.0
+        return [float(score) for score in (docs @ qvec) / (dnorm * qnorm)]
+
+    return rerank
+
+
 def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int = 8, all_scopes: bool = False,
-           embedder=None, reranker: Reranker | None = None) -> Result:
+           embedder=None, reranker: Reranker | None = None, source: str | None = None,
+           since: str | None = None) -> Result:
+    if source is not None and source not in SOURCES:
+        raise ValueError("source must be one of %s, not %r" % (", ".join(SOURCES), source))
+    if since is not None:
+        since = parse_since(since)
     k = max(0, min(int(k), MAX_K))
     model = getattr(embedder, "model_id", None)
     pools = [(name, indexes(name)) for name in dict.fromkeys((profile, SHARED_WIKI))]
@@ -83,12 +178,12 @@ def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int =
     qvec = None
     if model is not None and True in ready.values():
         qvec = np.asarray(embedder.embed_query(query), dtype=np.float32)
-    lists: dict[str, list[tuple[float, str, int]]] = {"bm25": bm25_shared(pools, query, allowed), "dense": []}
+    lists: dict[str, list[tuple[float, str, int]]] = {"bm25": bm25_shared(pools, query, allowed, source), "dense": []}
     rows: dict[str, dict] = {}
     for name, idx in pools:
         ids = {cid for _, owner, cid in lists["bm25"] if owner == name}
         if qvec is not None and ready[name]:
-            dense = _dense(idx, model, qvec, allowed)
+            dense = _dense(idx, model, qvec, allowed, source)
             lists["dense"] += [(key, name, cid) for cid, key in dense]
             ids.update(cid for cid, _ in dense)
         rows[name] = idx.chunks(ids)
@@ -98,9 +193,15 @@ def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int =
             # the indexer may have replaced or rescoped the chunk since the channel query
             if cid not in rows[name] or (allowed is not None and rows[name][cid].scope not in allowed):
                 continue
+            if not _allows(rows[name][cid], source, since):
+                continue
             cand = fused.setdefault((name, cid), Candidate(name, rows[name][cid]))
             cand.score += 1.0 / (RRF_K + rank)
             cand.channels.append(channel)
+    # Additive, not multiplicative: a bonus lifts fresh chunks without shrinking the score of an old but relevant
+    # one, so recall of older memory keeps its rank and only near-ties go to the newer chunk.
+    for cand in fused.values():
+        cand.score += RECENCY_WEIGHT * _recency(cand.row.header)
     if not any("dense" in c.channels for c in fused.values()):
         degraded = True  # only BM25 answered for this scope set
     ranked = sorted(fused.values(), key=lambda c: -c.score)
@@ -109,8 +210,12 @@ def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int =
         scores = list(reranker(query, [c.row.text[:FRAGMENT] for c in top]))
         order = sorted(range(len(top)), key=lambda i: -scores[i])
         ranked = [top[i] for i in order] + ranked[RERANK_TOP:]
-    ranked = ranked[:k]
-    ranked += expand(dict(pools), ranked, allowed)
+    ranked = _dedup(ranked)[:k]  # a duplicate must not take a top-k slot from a unique chunk
+    seen = {c.row.text for c in ranked}
+    for cand in expand(dict(pools), ranked, allowed):
+        if cand.row.text not in seen and _allows(cand.row, source, since):
+            seen.add(cand.row.text)
+            ranked.append(cand)
     return Result([_hit(c) for c in ranked], model, degraded)
 
 
@@ -123,10 +228,16 @@ def _dense_ready(idx, model: str | None) -> bool | None:
     return idx.model_id() == model and bool(idx.rows("SELECT 1 FROM vectors WHERE model_id = ? LIMIT 1", (model,)))
 
 
-def _scope_sql(allowed: set[str] | None) -> tuple[str, list[str]]:
-    if allowed is None:
-        return "", []
-    return " AND s.scope IN (%s)" % ",".join("?" * len(allowed)), sorted(allowed)
+def _scope_sql(allowed: set[str] | None, source: str | None = None) -> tuple[str, list[str]]:
+    """The SQL of the scope set and of the source filter (both read ``sources``, which every channel query joins)."""
+    where, args = "", []
+    if allowed is not None:
+        where += " AND s.scope IN (%s)" % ",".join("?" * len(allowed))
+        args += sorted(allowed)
+    if source is not None:
+        where += " AND s.kind = ?"
+        args.append(source)
+    return where, args
 
 
 def _match(query: str) -> str:
@@ -134,12 +245,12 @@ def _match(query: str) -> str:
     return " OR ".join('"%s"' % w for w in _WORD.findall(query))
 
 
-def _bm25(idx, query: str, allowed: set[str] | None) -> list[tuple[int, float]]:
+def _bm25(idx, query: str, allowed: set[str] | None, source: str | None = None) -> list[tuple[int, float]]:
     """``(chunk id, FTS5 rank)`` in BM25 order (lower rank is better), scope-filtered inside the query (``Index.fts`` has no scope filter, and
     cutting its list before filtering would let other scopes crowd the current one out)."""
     if not _WORD.search(query):
         return []
-    where, args = _scope_sql(allowed)
+    where, args = _scope_sql(allowed, source)
     return [(cid, rank) for cid, rank in idx.rows(
         "SELECT f.rowid, f.rank FROM chunks_fts f JOIN chunks c ON c.id = f.rowid JOIN sources s ON s.id = c.source_id "
         "WHERE chunks_fts MATCH ?" + where + " ORDER BY f.rank LIMIT ?", [_match(query), *args, CANDIDATES])]
@@ -193,7 +304,7 @@ def _hits(tokens: list[str], phrase: tuple[str, ...]) -> int:
     return sum(1 for i in range(len(tokens) - n + 1) if tuple(tokens[i:i + n]) == phrase)
 
 
-def bm25_shared(pools, query: str, allowed: set[str] | None) -> list[tuple[float, str, int]]:
+def bm25_shared(pools, query: str, allowed: set[str] | None, source: str | None = None) -> list[tuple[float, str, int]]:
     """The best ``CANDIDATES`` ``(key, index name, chunk id)``, best first: FTS5's ``bm25()`` as one table over
     every pool would give it (N, document frequency per phrase and average length summed over the pools).
     Every scope-filtered match of every pool is scored before the cut: an index's own top list is ordered by
@@ -202,7 +313,7 @@ def bm25_shared(pools, query: str, allowed: set[str] | None) -> list[tuple[float
     phrases = _phrases(query)
     if not phrases:
         return []
-    where, args = _scope_sql(allowed)
+    where, args = _scope_sql(allowed, source)
     # ponytail: tokenises every matching chunk per search, linear in the matches; past ~50k matches per query,
     # keep a persistent fts5vocab(instance) table in the store and take term frequencies from SQL.
     found = [(name, idx.rows(
@@ -230,15 +341,16 @@ def bm25_shared(pools, query: str, allowed: set[str] | None) -> list[tuple[float
     return sorted(out, key=lambda e: e[0])[:CANDIDATES]
 
 
-def _dense(idx, model: str, qvec: np.ndarray, allowed: set[str] | None) -> list[tuple[int, float]]:
+def _dense(idx, model: str, qvec: np.ndarray, allowed: set[str] | None,
+           source: str | None = None) -> list[tuple[int, float]]:
     """``(chunk id, -cosine)``, best first."""
     # ponytail: brute-force cosine over all chunks of the scope; switch to an ANN index (hnswlib or sqlite-vec) when a scope passes ~200k chunks.
     ids, mat = idx.vectors(model)
     if not ids or mat.shape[1] != qvec.shape[0]:
         return []
     ids = np.asarray(ids)
-    if allowed is not None:
-        where, args = _scope_sql(allowed)
+    if allowed is not None or source is not None:
+        where, args = _scope_sql(allowed, source)
         inside = {cid for (cid,) in idx.rows(
             "SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE 1 = 1" + where, args)}
         keep = np.fromiter((cid in inside for cid in ids), dtype=bool, count=len(ids))

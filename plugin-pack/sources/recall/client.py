@@ -26,8 +26,12 @@ class Client:
         self.base_url, self.timeout = base_url.rstrip("/"), timeout
 
     def search(self, profile: str, scope: dict, query: str, k: int, all_scopes: bool,
-               timeout: float | None = None) -> dict:
+               timeout: float | None = None, *, source: str | None = None, since: str | None = None) -> dict:
         body = {"profile": profile, "scope": scope, "query": query, "k": k, "all_scopes": all_scopes}
+        if source is not None:
+            body["source"] = source
+        if since is not None:
+            body["since"] = since
         return self._dict(self._call("POST", "/v1/search", body, timeout))
 
     def index_turn(self, profile: str, session_id: str, project_id: str | None, messages: list) -> None:

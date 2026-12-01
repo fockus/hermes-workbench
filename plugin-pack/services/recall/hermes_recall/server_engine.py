@@ -170,7 +170,8 @@ class Engine:
                 self._failed(profile, repr(exc))
         self._jobs.put(_EMBED)
 
-    def search(self, profile: str, scope: dict, query: str, k: int, all_scopes: bool) -> search_mod.Result:
+    def search(self, profile: str, scope: dict, query: str, k: int, all_scopes: bool,
+               source: str | None = None, since: str | None = None) -> search_mod.Result:
         for name in (profile, sources.SHARED_INDEX):  # the two indexes a search reads
             self.indexer.index(name)  # IndexOutdated: refused, nothing is reconciled or read
         for name in dict.fromkeys((profile, "default")):  # the shared wiki is reconciled with ``default``
@@ -180,7 +181,7 @@ class Engine:
             vector = embedder.embed_query_bounded(query)  # None: a background batch holds the embedder
         result = search_mod.search(self.indexer.index, profile=profile, scope=scope, query=query, k=k,
                                    all_scopes=all_scopes, embedder=None if vector is None else _Embedded(embedder, vector),
-                                   reranker=self.reranker)
+                                   reranker=self.reranker, source=source, since=since)
         return result if vector is not None or embedder is None else replace(result, model=embedder.model_id)
 
     def embed_query(self, query: str) -> list[float] | None:

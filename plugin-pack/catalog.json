@@ -1775,7 +1775,12 @@
     "recall": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
       "source_directory": "recall/plugin",
-      "tree": "11b59f2cec44b8365378c77749e1acf7a5cb142c"
+      "tree": "11b59f2cec44b8365378c77749e1acf7a5cb142c",
+      "working_tree_edits": [
+        "__init__.py",
+        "client.py",
+        "plugin.yaml"
+      ]
     },
     "soul-composer": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
@@ -1810,7 +1815,16 @@
     "recall-service": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
       "source_directory": "recall/hermes_recall",
-      "tree": "7706c565b26fcd8f61c576e7736e59e930dbde08"
+      "tree": "7706c565b26fcd8f61c576e7736e59e930dbde08",
+      "working_tree_edits": [
+        "search.py",
+        "server.py",
+        "server_engine.py"
+      ],
+      "additional_source_blobs": {
+        "scripts/hermes_runner.py": "d7832074304a12dbb7f9efc5429e11ee6f306f5d",
+        "scripts/hermes-python.sh": "3980d6be99d8b6059581600a9a87f5a791c823d1"
+      }
     },
     "llm-wiki": {
       "commit": "c5bdf680393a429d857397d03918406c2d0260cf",

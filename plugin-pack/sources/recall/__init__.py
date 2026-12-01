@@ -11,6 +11,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,8 @@ COMPACTION_BUDGET = 3.0  # seconds the post-compaction search may take (a backgr
 DELETE_BUDGET = 3.0  # seconds a session delete may wait for its pending turns and for the service
 SHUTDOWN_BUDGET = 20.0  # seconds a shutdown finalize may wait for the session summary (one-shot CLI exit)
 DEFAULT_K, MAX_K = 8, 20
+SOURCE_FILTERS = ("session", "memory_bank", "wiki")  # the service's sources (a chunk's kind)
+SINCE_ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 ROUTING = """## Memory routing
 | Question | Use |
 |---|---|
@@ -44,7 +47,10 @@ SCHEMA = {"name": "recall_search",
               "query": {"type": "string"},
               "k": {"type": "integer", "minimum": 1, "maximum": MAX_K, "description": "hits wanted, default 8"},
               "all_scopes": {"type": "boolean", "description": "search every project of this bot, default false"},
-              "scope": {"type": "string", "enum": ["current", "all"], "description": "'all' is all_scopes=true (REQ-010)"}}}}
+              "scope": {"type": "string", "enum": ["current", "all"], "description": "'all' is all_scopes=true (REQ-010)"},
+              "source": {"type": "string", "enum": list(SOURCE_FILTERS),
+                         "description": "only chunks of this source: 'session' (past chats), 'memory_bank' (the bank's notes) or 'wiki'"},
+              "since": {"type": "string", "description": "only chunks dated on or after this ISO date, YYYY-MM-DD"}}}}
 
 
 def _hermes_home() -> Path:
@@ -118,8 +124,10 @@ class Recall:
     def _scope(self, strict: bool = False, busy_timeout: float = 5.0) -> dict:
         return scope.resolve(self.ctx.session_cwd() or ".", self.home, strict=strict, busy_timeout=busy_timeout)
 
-    def _search(self, query: str, k: int, all_scopes: bool, timeout: float | None = None) -> dict:
-        return self.client.search(self.profile, self._scope(), query, k, all_scopes, timeout=timeout)
+    def _search(self, query: str, k: int, all_scopes: bool, timeout: float | None = None,
+                source: str | None = None, since: str | None = None) -> dict:
+        return self.client.search(self.profile, self._scope(), query, k, all_scopes, timeout=timeout,
+                                  source=source, since=since)
 
     def search_tool(self, args: dict, **_kw: Any) -> str:
         query = args.get("query")
@@ -127,8 +135,14 @@ class Recall:
             return json.dumps({"error": "query is required"})
         k = args.get("k")
         k = min(max(k, 1), MAX_K) if isinstance(k, int) and not isinstance(k, bool) else DEFAULT_K
+        source, since = args.get("source"), args.get("since")
+        if source is not None and source not in SOURCE_FILTERS:
+            return json.dumps({"error": "source must be one of %s" % ", ".join(SOURCE_FILTERS)})
+        if since is not None and not (isinstance(since, str) and SINCE_ISO.fullmatch(since)):
+            return json.dumps({"error": "since must be an ISO date (YYYY-MM-DD)"})
         try:
-            answer = self._search(query, k, args.get("all_scopes") is True or args.get("scope") == "all")
+            answer = self._search(query, k, args.get("all_scopes") is True or args.get("scope") == "all",
+                                  source=source, since=since)
         except Unavailable as exc:
             return json.dumps({"error": "recall_unavailable", "reason": exc.reason})
         except Exception as exc:  # noqa: BLE001 - the tool never raises

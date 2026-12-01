@@ -6,7 +6,8 @@ A stdlib ``ThreadingHTTPServer`` on 127.0.0.1 (default port 8765). ``create_serv
 embedder=None, reranker=None, missing=())`` returns it; the caller runs ``serve_forever`` and
 ``server_close()`` stops the background threads (server_engine). Every answer is JSON; ``error`` is a text.
 
-* ``POST /v1/search`` ``{profile, scope:{kind, project_id}, query, k (0..20, default 8), all_scopes}`` ->
+* ``POST /v1/search`` ``{profile, scope:{kind, project_id}, query, k (0..20, default 8), all_scopes,
+  source (session|memory_bank|wiki), since (YYYY-MM-DD)}`` ->
   ``200 {hits:[{source, ref, lines:[a, b]|null, scope, fragment, score, channels:[...]}], model, degraded}``;
   ``{profile, query, k:0, embed_only:true}`` -> ``{hits:[], embedding:[...]|null, model, degraded}``.
 * ``POST /v1/index/turn`` ``{profile, session_id, project_id, messages:[{role, text, ts}]}`` -> ``202 {queued:n}``
@@ -154,7 +155,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": "internal error"})
 
     def _search(self, engine: "Engine", body: dict) -> dict:
-        from hermes_recall.search import MAX_K
+        from hermes_recall.search import MAX_K, SOURCES, parse_since
 
         profile = self._profile(body.get("profile"))
         k = body.get("k", 8)
@@ -169,7 +170,15 @@ class _Handler(BaseHTTPRequestHandler):
             return {"hits": [], "embedding": embedding, "model": engine.status()["model"], "degraded": embedding is None}
         all_scopes = body.get("all_scopes", False)
         _need(isinstance(all_scopes, bool), "all_scopes must be a boolean")
-        result = engine.search(profile, scope, query, k, all_scopes)
+        source = body.get("source")
+        _need(source is None or source in SOURCES, "source must be one of %s" % ", ".join(SOURCES))
+        since = body.get("since")
+        if since is not None:
+            try:
+                since = parse_since(since)
+            except ValueError as exc:
+                raise Refused(400, str(exc)) from None
+        result = engine.search(profile, scope, query, k, all_scopes, source=source, since=since)
         return {"hits": [_hit(h) for h in result.hits], "model": result.model, "degraded": result.degraded}
 
     def _index(self, engine: "Engine", path: str, body: dict) -> dict:
