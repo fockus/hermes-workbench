@@ -5,7 +5,7 @@
   "base-overlays/llm-wiki/plugin/skills/work-with-wiki/SKILL.md": "a85c862edced012b890a8da3fbc0dc4cab2683ef0804397e5f48271e775b8d97",
   "base-overlays/llm-wiki/plugin/skills/work-with-wiki/references/capture.md": "fb7e18dac3314506882b8a59adc3c64aa7a4ac84dd65ae40abd6354d29cd5a83",
   "base-overlays/llm-wiki/plugin/skills/work-with-wiki/references/curator.md": "6b42e24ec7a213958209e62d7dd9c4f7590fa80bdd65db0cf41eea0ff4791373",
-  "base-overlays/llm-wiki/plugin/skills/work-with-wiki/scripts/capture.py": "c6667dd4da9dbc29c14a5537219e1ce60103ccac0f63e7f0d027850d53458a18",
+  "base-overlays/llm-wiki/plugin/skills/work-with-wiki/scripts/capture.py": "153c0aca446ee721c188ee07cfbb2f7889bc191ef5cc4a9bc386fa43490b543a",
   "base-overlays/llm-wiki/plugin/skills/work-with-wiki/scripts/curate.py": "0eb8bc1b4af6c7248fb353cde3da8c32c59dc5a2ecb76242fb789acb8b66fd29",
   "base-overlays/llm-wiki/plugin/skills/work-with-wiki/scripts/wiki_common.py": "de127bdfc6b8a2d7da2e5ed1167b9d110110054ac8451e6f21128739e06de38a",
   "base-overlays/llm-wiki/plugin/skills/work-with-wiki/scripts/wiki_grep.py": "5f9b9f05ffd4b040585d979444ee673ed1c1cf1c4a0c950516d2b0abdd6a7bdb",

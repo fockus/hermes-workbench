@@ -454,9 +454,13 @@ def _write(root, payload, day, record):
 
 
 def run(argv):
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--root", required=True)
-    parser.add_argument("--file", default="")
+    parser = argparse.ArgumentParser(
+        description="Deterministic turn capture (layer 1 of the LLM Wiki auto-fill).",
+        epilog="Reads one JSON turn record from stdin or --file and appends it to "
+               "<root>/.inbox/<YYYY-MM-DD>/<session8>-<turn8>.json.",
+    )
+    parser.add_argument("--root", required=True, help="Wiki root whose .inbox/ receives the record")
+    parser.add_argument("--file", default="", help="JSON turn record (stdin when omitted)")
     args, _ = parser.parse_known_args(argv)
 
     root = Path(args.root).expanduser().resolve()
