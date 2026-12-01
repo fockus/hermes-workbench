@@ -4,6 +4,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import threading
+import time
 
 _SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 
@@ -87,8 +89,12 @@ def _scope(ctx):
     return root, scope, (raw, str(root))
 
 
-def _scope_for(ctx, raw):
-    """(wiki root, scope) for a session cwd: the folder's own wiki, a Hermes project's, else the shared one."""
+def _scope_for(ctx, raw, create=True):
+    """(wiki root, scope) for a session cwd: the folder's own wiki, a Hermes project's, else the shared one.
+
+    ``create=False`` never initializes a wiki: the capture hook runs at the end of a
+    turn and must not pay for an init just to append to a queue.
+    """
     shared = _shared_root()
     cwd = _directory(raw) if raw else None
     owner = _project_owner(cwd, shared) if cwd else None
@@ -104,7 +110,7 @@ def _scope_for(ctx, raw):
     meta = root / '.index'
     if any(path.is_symlink() for path in (root, config, meta, meta / 'wiki.sqlite3')):
         raise WikiUnavailable('wiki_scope_unsafe')
-    if not root.exists() and owner.is_relative_to(shared):
+    if not root.exists() and create and owner.is_relative_to(shared):
         # A Hermes-owned scope gets its wiki on first use; a project folder's wiki is never created here.
         owner.mkdir(parents=True, exist_ok=True)
         _run(ctx, 'init', [], root)
@@ -218,6 +224,186 @@ def _handler(ctx, command):
     return handle
 
 
+# --- deterministic turn capture (layer 1) -----------------------------------
+#
+# ``post_tool_call`` appends one compact line per tool call to an in-memory
+# per-turn buffer; ``on_session_end`` (which fires at the end of every turn)
+# flushes that buffer through ``skills/work-with-wiki/scripts/capture.py``,
+# which owns every filesystem effect.  The hooks never raise, never write to
+# the wiki on the hot path, and bound the child process to a couple of seconds.
+
+_CAPTURE_PATH_TOOLS = {'write_file', 'patch'}
+_CAPTURE_MAX_TOOLS = 120          # entries kept per turn
+_CAPTURE_TARGET_CHARS = 200       # never the full argument blob
+_CAPTURE_TTL_SECONDS = 3600       # an abandoned turn buffer is dropped after this
+_CAPTURE_WAIT_SECONDS = 2.5       # best-effort wait; the child keeps running after it
+_capture_turns = {}
+_capture_touched = {}
+_capture_lock = threading.Lock()
+
+
+def _capture_enabled(ctx):
+    try:
+        value = ctx.get_config('capture', True)
+    except Exception:
+        return True
+    return value not in (False, 0, 'false', 'False', 'off', 'no', '')
+
+
+def _capture_target(name, args):
+    """File path for write_file/patch, first 200 chars of the command for terminal."""
+    try:
+        if not isinstance(args, dict):
+            return ''
+        key = 'command' if name == 'terminal' else 'path'
+        if name != 'terminal' and name not in _CAPTURE_PATH_TOOLS:
+            return ''
+        value = args.get(key)
+        return value[:_CAPTURE_TARGET_CHARS] if isinstance(value, str) else ''
+    except Exception:
+        return ''
+
+
+def _capture_key(session_id, turn_id):
+    return (str(session_id or ''), str(turn_id or ''))
+
+
+def _capture_append(key, entry):
+    now = time.time()
+    with _capture_lock:
+        for stale in [k for k, seen in _capture_touched.items() if now - seen > _CAPTURE_TTL_SECONDS]:
+            _capture_touched.pop(stale, None)
+            _capture_turns.pop(stale, None)
+        while len(_capture_turns) >= 64:
+            _capture_turns.pop(next(iter(_capture_turns)))
+        _capture_touched[key] = now
+        buffer = _capture_turns.setdefault(key, [])
+        if len(buffer) < _CAPTURE_MAX_TOOLS:
+            buffer.append(entry)
+
+
+def _capture_pop(key):
+    with _capture_lock:
+        _capture_touched.pop(key, None)
+        return _capture_turns.pop(key, [])
+
+
+def _capture_root(ctx):
+    """Wiki root for this session, without ever initializing one."""
+    try:
+        raw = ctx.session_cwd()
+    except Exception:
+        return None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        root, _scope = _scope_for(ctx, raw, create=False)
+    except (WikiUnavailable, OSError, subprocess.SubprocessError):
+        return None
+    return root
+
+
+def _capture_spawn(ctx, root, record):
+    """Stage the record and let capture.py append it; bounded and fail-open."""
+    staged = None
+    try:
+        configured = ctx.get_config('runtime_root', '')
+        if not isinstance(configured, str) or not Path(configured).is_absolute():
+            return
+        runtime = Path(configured).resolve()
+        python = runtime / '.venv' / 'bin' / 'python'
+        script = Path(__file__).resolve().parent / 'skills' / 'work-with-wiki' / 'scripts' / 'capture.py'
+        if not python.is_file() or not script.is_file():
+            return
+        stage_dir = root / '.inbox' / '.stage'
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        staged = stage_dir / ('%s-%d-%d.json' % (record['id'], os.getpid(), time.time_ns()))
+        staged.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+        env = {name: os.environ[name] for name in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL') if name in os.environ}
+        env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+        process = subprocess.Popen(
+            [str(python), '-E', '-s', '-B', str(script), '--root', str(root), '--file', str(staged)],
+            cwd=str(runtime), env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True,
+        )
+        try:
+            process.wait(timeout=_CAPTURE_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass  # the child owns its own caps; never hold the turn for it
+    except Exception:
+        if staged is not None:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+
+
+def _on_tool_call(ctx, *, tool_name='', args=None, status=None, session_id=None,
+                  turn_id=None, **kwargs):
+    """post_tool_call observer: one compact line per tool call, no disk, no raise."""
+    try:
+        if not _capture_enabled(ctx):
+            return
+        name = tool_name if isinstance(tool_name, str) else ''
+        if not name:
+            return
+        ok = status is None or str(status).strip().lower() in ('', 'ok', 'success', 'completed')
+        _capture_append(_capture_key(session_id, turn_id),
+                        {'name': name[:64], 'target': _capture_target(name, args), 'ok': ok})
+    except Exception:
+        pass
+
+
+def _on_turn_end(ctx, *, session_id=None, turn_id=None, task_id=None, platform=None,
+                 model=None, completed=False, failed=False, interrupted=False,
+                 turn_exit_reason=None, **kwargs):
+    """on_session_end observer: flush a clean turn's buffer into the capture queue."""
+    try:
+        key = _capture_key(session_id, turn_id)
+        if not _capture_enabled(ctx):
+            _capture_pop(key)
+            return
+        tools = _capture_pop(key)
+        if not tools or not completed or failed or interrupted:
+            return
+        root = _capture_root(ctx)
+        if root is None:
+            return
+        tools_out, files_out, commands_out = [], [], []
+        for entry in tools:
+            tools_out.append(entry)
+            name = entry.get('name')
+            if name in _CAPTURE_PATH_TOOLS and entry.get('target'):
+                files_out.append({'path': entry['target'], 'action': 'write'})
+            elif name == 'terminal' and entry.get('target'):
+                commands_out.append({'cmd': entry['target'], 'ok': entry.get('ok', True)})
+        record = {
+            'version': 1,
+            'session_id': str(session_id or ''),
+            'turn_id': str(turn_id or ''),
+            'task_id': str(task_id or '') or None,
+            'platform': platform,
+            'model': model,
+            'completed': bool(completed),
+            'interrupted': bool(interrupted),
+            'turn_exit_reason': turn_exit_reason,
+            'tools': tools_out,
+            'files_written': files_out,
+            'commands': commands_out,
+            'notes': [],
+        }
+        record['id'] = '%s-%s' % (_capture_slug(session_id), _capture_slug(turn_id))
+        _capture_spawn(ctx, root, record)
+    except Exception:
+        pass
+
+
+def _capture_slug(value, width=8):
+    cleaned = re.sub(r'[^A-Za-z0-9_-]+', '', str(value or ''))
+    return cleaned[:width] or 'unknown'[:width]
+
+
 _STRING = {'type': 'string'}
 _INTEGER = {'type': 'integer'}
 _TOOLS = {
@@ -242,3 +428,8 @@ def register(ctx):
         }}
         ctx.register_tool(name=name, toolset='llm-wiki', schema=schema,
                           handler=_handler(ctx, command), description=description)
+    try:
+        ctx.register_hook('post_tool_call', lambda **kwargs: _on_tool_call(ctx, **kwargs))
+        ctx.register_hook('on_session_end', lambda **kwargs: _on_turn_end(ctx, **kwargs))
+    except (AttributeError, TypeError):
+        pass  # a core without hook registration still serves the four tools

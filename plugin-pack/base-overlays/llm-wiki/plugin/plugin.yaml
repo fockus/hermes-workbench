@@ -7,9 +7,16 @@ author: fockus
 license: MIT
 description: Local scope-aware search, reading and graph traversal for curated LLM Wikis.
 provides_tools: [llm_wiki_status, llm_wiki_search, llm_wiki_read, llm_wiki_graph]
+provides_hooks: [post_tool_call, on_session_end]
 config_schema:
   runtime_root:
     type: str
     default: ""
     label: Trusted Wiki runtime checkout
     description: Absolute path to a reviewed skill-llm-wiki checkout with its provisioned local Python environment.
+  capture:
+    type: bool
+    default: true
+    label: Capture finished turns into the Wiki inbox
+    description: Buffer the turn's tool calls in memory and queue one capture record per completed turn under .inbox/ for layer 2 to curate. Disable to stop all capture.
+
