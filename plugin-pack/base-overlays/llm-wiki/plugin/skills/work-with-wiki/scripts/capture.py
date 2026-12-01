@@ -34,6 +34,7 @@ MAX_FILES = 50                            # files hashed / considered per turn
 MAX_TOTAL_BYTES = 20_000_000              # bytes copied per turn
 MAX_COMMAND_CHARS = 200                   # terminal target already clipped by the hook
 MAX_NOTES = 40
+MAX_TASK_CHARS = 2000                     # task.summary / task.goal cap
 
 # Copyable artifact extensions -> record ``kind``.
 KINDS = {
@@ -286,6 +287,28 @@ def _notes(record):
     return out
 
 
+def _task_text(value):
+    """One scrubbed, bounded task field; '' for anything but a string."""
+    return _text(_scrub(value), MAX_TASK_CHARS) if isinstance(value, str) else ""
+
+
+def _task(record, status):
+    """``task`` block: the turn's summary/goal when the hook supplied them."""
+    task = record.get("task")
+    summary = goal = ""
+    if isinstance(task, dict):
+        summary = _task_text(task.get("summary"))
+        goal = _task_text(task.get("goal"))
+    elif isinstance(task, str):
+        summary = _task_text(task)
+    if not summary:
+        summary = _task_text(record.get("summary"))
+    block = {"summary": summary, "status": status}
+    if goal:
+        block["goal"] = goal
+    return block
+
+
 def _hash_index(path):
     index = {}
     try:
@@ -403,8 +426,7 @@ def build(record, root, cfg, day):
         "interrupted": interrupted,
         "turn_exit_reason": str(record.get("turn_exit_reason") or "")[:64] or None,
         "status": status,
-        "task": {"summary": _text(record.get("summary") or record.get("task"), 500),
-                 "status": status},
+        "task": _task(record, status),
         "tools": tool_list,
         "files_written": files,
         "files_touched": [{"path": f["path"], "action": f["action"],

@@ -28,6 +28,9 @@ Per completed turn (`completed=True`, not `failed`, not `interrupted`):
 - `commands` — the terminal command lines, clipped to 200 characters and scrubbed of
   credential shapes.
 - `artifacts` — files *copied* into `raw/artifacts/<YYYY-MM-DD>/` (see below).
+- `task.summary` — the turn's final assistant text, whitespace-collapsed and clipped to
+  2000 characters (the hook already clips it to 400); `task.goal` — the turn's user
+  message, same clip, present only when the model actually saw one.
 - turn metadata: `session_id`, `turn_id`, `task_id`, `platform`, `model`, `status`.
 
 Interrupted, failed and tool-less turns write nothing; their buffers are dropped.

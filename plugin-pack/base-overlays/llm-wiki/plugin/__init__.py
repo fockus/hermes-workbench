@@ -227,19 +227,29 @@ def _handler(ctx, command):
 # --- deterministic turn capture (layer 1) -----------------------------------
 #
 # ``post_tool_call`` appends one compact line per tool call to an in-memory
-# per-turn buffer; ``on_session_end`` (which fires at the end of every turn)
-# flushes that buffer through ``skills/work-with-wiki/scripts/capture.py``,
-# which owns every filesystem effect.  The hooks never raise, never write to
-# the wiki on the hot path, and bound the child process to a couple of seconds.
+# per-turn buffer, ``post_llm_call`` keeps the turn's final assistant text, and
+# ``on_session_end`` (which fires at the end of every turn) flushes both through
+# ``skills/work-with-wiki/scripts/capture.py``, which owns every filesystem
+# effect.  The hooks never raise, never write to the wiki on the hot path, and
+# bound the child process to a couple of seconds.
+#
+# ``post_llm_call`` is the only hook that sees the turn's text (``on_session_end``
+# carries the turn coordinates, no response), so the summary is buffered there.
 
 _CAPTURE_PATH_TOOLS = {'write_file', 'patch'}
 _CAPTURE_MAX_TOOLS = 120          # entries kept per turn
 _CAPTURE_TARGET_CHARS = 200       # never the full argument blob
+_CAPTURE_SUMMARY_CHARS = 400      # one-line task.summary, never the full reply
 _CAPTURE_TTL_SECONDS = 3600       # an abandoned turn buffer is dropped after this
 _CAPTURE_WAIT_SECONDS = 2.5       # best-effort wait; the child keeps running after it
+# A reply that is only a serialized tool call is not a summary.
+_CAPTURE_TOOL_JSON_KEYS = {'tool_calls', 'tool_call', 'function_call', 'function',
+                           'arguments', 'args', 'parameters', 'id', 'type', 'role', 'name'}
 _capture_turns = {}
+_capture_text = {}                # key -> {'summary': str, 'goal': str}
 _capture_touched = {}
 _capture_lock = threading.Lock()
+
 
 
 def _capture_enabled(ctx):
@@ -268,14 +278,24 @@ def _capture_key(session_id, turn_id):
     return (str(session_id or ''), str(turn_id or ''))
 
 
+def _capture_prune(now):
+    """Drop abandoned turns and cap memory. Caller holds ``_capture_lock``."""
+    for stale in [k for k, seen in _capture_touched.items() if now - seen > _CAPTURE_TTL_SECONDS]:
+        _capture_touched.pop(stale, None)
+        _capture_turns.pop(stale, None)
+        _capture_text.pop(stale, None)
+    while len(_capture_turns) >= 64:
+        dropped = next(iter(_capture_turns))
+        _capture_turns.pop(dropped, None)
+        _capture_text.pop(dropped, None)
+    while len(_capture_text) >= 64:
+        _capture_text.pop(next(iter(_capture_text)))
+
+
 def _capture_append(key, entry):
     now = time.time()
     with _capture_lock:
-        for stale in [k for k, seen in _capture_touched.items() if now - seen > _CAPTURE_TTL_SECONDS]:
-            _capture_touched.pop(stale, None)
-            _capture_turns.pop(stale, None)
-        while len(_capture_turns) >= 64:
-            _capture_turns.pop(next(iter(_capture_turns)))
+        _capture_prune(now)
         _capture_touched[key] = now
         buffer = _capture_turns.setdefault(key, [])
         if len(buffer) < _CAPTURE_MAX_TOOLS:
@@ -285,7 +305,60 @@ def _capture_append(key, entry):
 def _capture_pop(key):
     with _capture_lock:
         _capture_touched.pop(key, None)
+        _capture_text.pop(key, None)
         return _capture_turns.pop(key, [])
+
+
+def _capture_tool_json(text):
+    """True when *text* is only a serialized tool call, never a reply."""
+    if text[:1] not in '{[':
+        return False
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False
+    items = parsed if isinstance(parsed, list) else [parsed]
+    keys = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return False
+        keys |= set(item)
+    return bool(keys) and keys <= _CAPTURE_TOOL_JSON_KEYS
+
+
+def _capture_line(value, limit):
+    """One-line text for the record: whitespace collapsed, clipped, else ''."""
+    if not isinstance(value, str):
+        return ''
+    text = ' '.join(value.split())
+    if not text:
+        return ''
+    return text if len(text) <= limit else text[:limit].rstrip()
+
+
+def _capture_summary(value):
+    """The turn's reply as a summary, or '' for empty/tool-call-only text."""
+    if not isinstance(value, str):
+        return ''
+    collapsed = ' '.join(value.split())
+    if not collapsed or _capture_tool_json(collapsed):
+        return ''
+    return collapsed if len(collapsed) <= _CAPTURE_SUMMARY_CHARS else \
+        collapsed[:_CAPTURE_SUMMARY_CHARS].rstrip()
+
+
+def _capture_note_text(key, summary, goal):
+    """Keep the turn's last non-empty summary and its first real user message."""
+    now = time.time()
+    with _capture_lock:
+        _capture_prune(now)
+        _capture_touched[key] = now
+        entry = _capture_text.setdefault(key, {'summary': '', 'goal': ''})
+        if summary:
+            entry['summary'] = summary      # last non-empty reply wins
+        if goal and not entry['goal']:
+            entry['goal'] = goal            # first user message of the turn only
+
 
 
 def _capture_root(ctx):
@@ -355,6 +428,32 @@ def _on_tool_call(ctx, *, tool_name='', args=None, status=None, session_id=None,
         pass
 
 
+def _on_llm_call(ctx, *, session_id=None, turn_id=None, assistant_response=None,
+                 user_message=None, conversation_history=None, **kwargs):
+    """post_llm_call observer: keep the turn's final text for the capture record."""
+    try:
+        if not _capture_enabled(ctx):
+            return
+        summary = _capture_summary(assistant_response)
+        goal = _capture_line(user_message, _CAPTURE_SUMMARY_CHARS)
+        if not goal and isinstance(conversation_history, list):
+            for message in reversed(conversation_history):
+                if not isinstance(message, dict) or message.get('role') != 'user':
+                    continue
+                content = message.get('content')
+                if isinstance(content, list):  # structured content: text parts only
+                    content = ' '.join(part.get('text', '') for part in content
+                                       if isinstance(part, dict))
+                goal = _capture_line(content, _CAPTURE_SUMMARY_CHARS)
+                if goal:
+                    break
+        if not summary and not goal:
+            return
+        _capture_note_text(_capture_key(session_id, turn_id), summary, goal)
+    except Exception:
+        pass
+
+
 def _on_turn_end(ctx, *, session_id=None, turn_id=None, task_id=None, platform=None,
                  model=None, completed=False, failed=False, interrupted=False,
                  turn_exit_reason=None, **kwargs):
@@ -364,6 +463,7 @@ def _on_turn_end(ctx, *, session_id=None, turn_id=None, task_id=None, platform=N
         if not _capture_enabled(ctx):
             _capture_pop(key)
             return
+        text = _capture_text.pop(key, {})
         tools = _capture_pop(key)
         if not tools or not completed or failed or interrupted:
             return
@@ -388,6 +488,8 @@ def _on_turn_end(ctx, *, session_id=None, turn_id=None, task_id=None, platform=N
             'completed': bool(completed),
             'interrupted': bool(interrupted),
             'turn_exit_reason': turn_exit_reason,
+            'task': {'summary': text.get('summary') or '',
+                     'goal': text.get('goal') or ''},
             'tools': tools_out,
             'files_written': files_out,
             'commands': commands_out,
@@ -430,6 +532,7 @@ def register(ctx):
                           handler=_handler(ctx, command), description=description)
     try:
         ctx.register_hook('post_tool_call', lambda **kwargs: _on_tool_call(ctx, **kwargs))
+        ctx.register_hook('post_llm_call', lambda **kwargs: _on_llm_call(ctx, **kwargs))
         ctx.register_hook('on_session_end', lambda **kwargs: _on_turn_end(ctx, **kwargs))
     except (AttributeError, TypeError):
         pass  # a core without hook registration still serves the four tools

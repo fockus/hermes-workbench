@@ -7,7 +7,7 @@ author: fockus
 license: MIT
 description: Local scope-aware search, reading and graph traversal for curated LLM Wikis.
 provides_tools: [llm_wiki_status, llm_wiki_search, llm_wiki_read, llm_wiki_graph]
-provides_hooks: [post_tool_call, on_session_end]
+provides_hooks: [post_tool_call, post_llm_call, on_session_end]
 config_schema:
   runtime_root:
     type: str
