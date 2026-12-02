@@ -4,3 +4,4 @@ __pycache__/
 .live/
 .live.new/
 .live.old/
+/archive/
