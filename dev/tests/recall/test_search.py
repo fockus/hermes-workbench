@@ -86,7 +86,8 @@ def test_hit_carries_source_lines_and_a_400_character_fragment(world):
 
 # --- RRF (REQ-011) ----------------------------------------------------------------------------------
 
-def test_rrf_chunk_second_in_bm25_and_first_in_dense_beats_bm25_only_first(world):
+def test_rrf_chunk_second_in_bm25_and_first_in_dense_beats_bm25_only_first(world, monkeypatch):
+    monkeypatch.setattr("hermes_recall.search.RECENCY_WEIGHT", 0.0)  # the fused score alone
     embedder = FakeEmbedder(fixed={"second": (1.0, 0.0), "third": (0.6, 0.8), "zebra": (1.0, 0.0)})
     only_bm25 = world.doc("default", "bank/one.md", "zebra zebra zebra first")
     world.doc("default", "bank/two.md", "zebra zebra grass second")

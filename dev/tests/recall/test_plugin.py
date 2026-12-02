@@ -69,7 +69,7 @@ def closed_url():
 def test_register_adds_the_tool_the_hooks_the_command_and_the_routing_section(work):
     ctx = registered("http://127.0.0.1:1", work)
     schema = ctx.tools["recall_search"].schema
-    assert set(schema["parameters"]["properties"]) == {"query", "k", "all_scopes", "scope"}
+    assert set(schema["parameters"]["properties"]) == {"query", "k", "all_scopes", "scope", "source", "since"}
     assert schema["parameters"]["required"] == ["query"]
     assert set(ctx.hooks) == {"pre_llm_call", "post_llm_call", "post_compaction", "on_session_finalize", "on_session_delete"}
     assert "recall" in ctx.commands and "recall-routing" in ctx.sections

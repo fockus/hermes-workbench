@@ -8,7 +8,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-LAYOUT = runpy.run_path(str(ROOT / 'dev/build.py'))['LAYOUT']
+BUILD = runpy.run_path(str(ROOT / 'dev/build.py'))
+LAYOUT = BUILD['LAYOUT']
 
 
 class DevBuild(unittest.TestCase):
@@ -18,6 +19,16 @@ class DevBuild(unittest.TestCase):
         self.assertEqual(packaged - set(LAYOUT.values()), set())
         for path in packaged:
             self.assertTrue((ROOT / 'plugin-pack' / path / 'plugin.yaml').is_file(), path)
+
+    def test_every_source_file_reaches_the_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td) / 'tree'
+            BUILD['copy_sources'](stage)
+            for name, source in LAYOUT.items():
+                base = ROOT / 'plugin-pack' / source
+                for f in base.rglob('*'):
+                    if f.is_file() and '__pycache__' not in f.parts:
+                        self.assertTrue((stage / name / f.relative_to(base)).is_file(), f)
 
     def test_unrelated_folder_is_not_replaced(self):
         with tempfile.TemporaryDirectory() as td:

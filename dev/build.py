@@ -22,6 +22,15 @@ LAYOUT = {name: 'sources/' + name for name in
 }
 
 
+def copy_sources(stage):
+    skip = shutil.ignore_patterns('__pycache__', '.DS_Store')
+    shutil.copytree(ROOT / 'dev', stage, ignore=skip)
+    (stage / 'build.py').unlink()
+    for name, source in LAYOUT.items():
+        shutil.copytree(PACK / source, stage / name, ignore=skip, dirs_exist_ok=True)
+    shutil.copy2(PACK / 'standalone/harness-runner/scripts/uc', stage / 'scripts/uc')
+
+
 def build(dest):
     if dest.exists() and not (dest / 'scripts/hermes_runner.py').is_file():
         sys.exit(f'{dest} is not a tree built by this script; nothing replaced')
@@ -29,11 +38,7 @@ def build(dest):
     pack['verify']()
     stage = dest.with_name(dest.name + '.new')
     shutil.rmtree(stage, ignore_errors=True)
-    skip = shutil.ignore_patterns('__pycache__', '.DS_Store', 'build.py')
-    shutil.copytree(ROOT / 'dev', stage, ignore=skip)
-    for name, source in LAYOUT.items():
-        shutil.copytree(PACK / source, stage / name, ignore=skip, dirs_exist_ok=True)
-    shutil.copy2(PACK / 'standalone/harness-runner/scripts/uc', stage / 'scripts/uc')
+    copy_sources(stage)
     progress = pack['pkg_progress'](None, dict(os.environ))
     (stage / 'workflows/vendor/pi-subagents/progress.js').write_bytes(progress)
     old = dest.with_name(dest.name + '.old')
