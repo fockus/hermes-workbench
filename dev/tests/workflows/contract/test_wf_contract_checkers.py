@@ -55,12 +55,14 @@ def _registry() -> list[dict]:
     return json.loads(block.group(1))["checkers"]
 
 
+@pytest.mark.skipif(not SPEC.is_dir(), reason="the specs live in the private Memory Bank")
 def test_checks_cover_every_gated_requirement_once():
     text = (SPEC / "requirements.md").read_text(encoding="utf-8")
     gated = sorted(set(re.findall(r"^- \*\*(REQ-\d{3})\*\*", text, re.M)))
     assert len(gated) == 37 and IDS == gated
 
 
+@pytest.mark.skipif(not SPEC.is_dir(), reason="the specs live in the private Memory Bank")
 def test_registry_runs_each_check_through_its_own_test():
     rows = _registry()
     assert sorted(r["covers"][0] for r in rows) == IDS

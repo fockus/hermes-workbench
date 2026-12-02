@@ -58,7 +58,7 @@
   "notices/volcengine--OpenViking-e855796c.txt": "1bd87fa6d9a5c79daf0c2af042b6725c9773bf095cc3d1bdf3656e66d1c3e5b1",
   "services/recall/hermes_recall/__init__.py": "84ec11e2a8172fa6082cd18e283b213de5b2d6c907e13483bc2e8b685a47757f",
   "services/recall/hermes_recall/chunker.py": "13ee113837f2a5937bb9a1da7beea3e0dc9f9bc1514aead9b0cb7e7c023aa5ca",
-  "services/recall/hermes_recall/embedders.py": "380d7229bb522525c188498d46e58734ec72249dd87065bb2bb63baf0220d859",
+  "services/recall/hermes_recall/embedders.py": "7a1b89877aec92aa44d000fad47d40a6f24da8c7b5a679a50b14c0791550ecf9",
   "services/recall/hermes_recall/embedders_idle.py": "5f2ab9572f83b6a4f02254b2519e190a4942a8aa227a946d1494aa21af9003d9",
   "services/recall/hermes_recall/eval.py": "9f994852bb7e09c03aee40f0f30a86899cfb1f0d8f3fb815373f2fa9821b7192",
   "services/recall/hermes_recall/eval_calibrate.py": "1c24fa1dd7b6e9ffba4808a52b189e955b9e5c7e9744ce802329d93c79140bd7",

@@ -47,6 +47,7 @@ from hermes_recall.embedders_idle import IdleEmbedder
 __all__ = ["Embedder", "IdleEmbedder", "ModelSpec", "MODELS", "OnnxEmbedder", "QueryEmbedder", "load", "models_dir",
            "name_for"]
 
+DOCUMENT_THREADS = 2  # M1 Pro, load 38: queries p95 233 ms against 973+ with every core, 21 documents/min against 22-29
 QUERY_WAIT = 1.5  # seconds a query embedding waits behind a background document batch (~25 s on CPU)
 
 
@@ -188,6 +189,7 @@ class OnnxEmbedder:
         self.model_id, self.dimensions, self.max_tokens = spec.model_id, spec.dimensions, spec.max_tokens
         self._session: Any = None
         self._tokenizer: Any = None
+        self._threads: int | None = None  # None: every core
         self._lock = threading.RLock()
 
     @property
@@ -201,7 +203,9 @@ class OnnxEmbedder:
         return self._embed([self.spec.query_prefix + text])[0]
 
     def twin(self) -> "OnnxEmbedder":
-        """The same model with its own session (about 0.5 GB when loaded)."""
+        """The same model with its own session for queries (about 0.5 GB when loaded). This one becomes the
+        background side and leaves the cores to the queries; call it before the first embed."""
+        self._threads = DOCUMENT_THREADS
         return OnnxEmbedder(self.spec, self.folder)
 
     def unload(self) -> None:
@@ -218,8 +222,13 @@ class OnnxEmbedder:
                 tokenizer = tokenizers.Tokenizer.from_file(str(self.folder / "tokenizer.json"))
                 tokenizer.no_truncation()
                 tokenizer.no_padding()
+                options = {}
+                if self._threads is not None:
+                    options["sess_options"] = limited = onnxruntime.SessionOptions()
+                    limited.intra_op_num_threads = self._threads
+                    limited.add_session_config_entry("session.intra_op.allow_spinning", "0")
                 session = onnxruntime.InferenceSession(str(self.folder / "model.onnx"),
-                                                       providers=["CPUExecutionProvider"])
+                                                       providers=["CPUExecutionProvider"], **options)
                 self._session, self._tokenizer = session, tokenizer
             return self._session, self._tokenizer
 

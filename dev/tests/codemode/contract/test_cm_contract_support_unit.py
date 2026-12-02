@@ -84,6 +84,7 @@ def _registry() -> list[dict]:
     return json.loads(block.group(1))["checkers"]
 
 
+@pytest.mark.skipif(not TASKS.is_file(), reason="the specs live in the private Memory Bank")
 def test_every_registry_checker_names_one_test_in_its_file():
     for checker in _registry():
         tree = ast.parse((HERE.parents[2] / checker["path"]).read_text())

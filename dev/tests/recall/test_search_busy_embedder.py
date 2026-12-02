@@ -106,6 +106,23 @@ def test_both_sessions_are_unloaded_when_idle(recall_home):
     assert not wrapped.loaded and not inner.second.loaded
 
 
+def test_only_the_document_session_is_limited_to_a_few_cores(monkeypatch, tmp_path):
+    import onnxruntime
+    import tokenizers
+    from hermes_recall import embedders
+
+    opened = []
+    monkeypatch.setattr(onnxruntime, "InferenceSession", lambda path, providers, sess_options=None:
+                        opened.append(sess_options and sess_options.intra_op_num_threads))
+    monkeypatch.setattr(tokenizers.Tokenizer, "from_file", lambda path: type("T", (), {
+        "no_truncation": lambda s: None, "no_padding": lambda s: None})())
+    documents = embedders.OnnxEmbedder(embedders.MODELS["pplx-v1"], tmp_path)
+    queries = documents.twin()
+    documents._load()
+    queries._load()
+    assert opened == [embedders.DOCUMENT_THREADS, None]
+
+
 def test_embed_only_while_the_embedder_is_held_returns_no_vector_fast(recall_home):
     write(recall_home / ".memory-bank" / "otter.md", "# Otter\nthe otter builds a dam\n")
     embedder = Holdable()
