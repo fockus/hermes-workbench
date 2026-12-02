@@ -51,7 +51,7 @@ def sha(path):
 
 def verify():
     need(
-        len(ROWS) == len(CAT["registrations"]) == 92,
+        len(ROWS) == len(CAT["registrations"]) == 93,
         "inventory count/uniqueness differs",
     )
     need(CAT["host"]["commit"] == BASE["LOCK"]["commit"], "different host lock")
