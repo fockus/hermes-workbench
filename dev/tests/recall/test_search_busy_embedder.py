@@ -48,6 +48,64 @@ def test_search_while_a_background_batch_holds_the_embedder_answers_from_bm25_fa
     assert [h for h in body["hits"] if "otter" in h["fragment"]]
 
 
+class Paired(Holdable):
+    """A model that can open a second session, as ``OnnxEmbedder`` does."""
+
+    def twin(self):
+        self.second = Recorder()
+        return self.second
+
+
+def test_search_stays_dense_while_a_background_batch_runs_when_the_model_has_a_second_session(recall_home):
+    write(recall_home / ".memory-bank" / "otter.md", "# Otter\nthe otter builds a dam\n")
+    embedder = Paired()
+    with serve(recall_home, embedder=embedder) as srv:
+        assert eventually(lambda: not search(srv, "otter dam")[1]["degraded"])
+        embedder.hold.set()
+        background = threading.Thread(target=srv.engine.embedder.embed_documents, args=(["batch"],), daemon=True)
+        background.start()
+        try:
+            assert embedder.entered.wait(5)
+            start = time.perf_counter()
+            code, body = search(srv, "otter dam")
+            elapsed = time.perf_counter() - start
+        finally:
+            embedder.hold.clear()
+            background.join(12)
+
+    assert (code, body["degraded"]) == (200, False)
+    assert elapsed < 1.0
+    assert "otter dam" in embedder.second.queries and "otter dam" not in embedder.queries
+
+
+def test_both_sessions_are_unloaded_when_idle(recall_home):
+    from hermes_recall.embedders import QueryEmbedder
+
+    class Session(Recorder):
+        loaded = False
+
+        def embed_query(self, text):
+            self.loaded = True
+            return super().embed_query(text)
+
+        def unload(self):
+            self.loaded = False
+
+    class Pair(Session):
+        def twin(self):
+            self.second = Session()
+            return self.second
+
+    now = [0.0]
+    inner = Pair()
+    wrapped = QueryEmbedder(inner, idle_seconds=10, clock=lambda: now[0])
+    wrapped.embed_query_bounded("q")
+    assert wrapped.loaded and inner.second.loaded
+    now[0] = 11.0
+    assert wrapped.check_idle() is True
+    assert not wrapped.loaded and not inner.second.loaded
+
+
 def test_embed_only_while_the_embedder_is_held_returns_no_vector_fast(recall_home):
     write(recall_home / ".memory-bank" / "otter.md", "# Otter\nthe otter builds a dam\n")
     embedder = Holdable()

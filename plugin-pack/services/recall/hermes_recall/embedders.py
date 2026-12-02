@@ -51,20 +51,41 @@ QUERY_WAIT = 1.5  # seconds a query embedding waits behind a background document
 
 
 class QueryEmbedder(IdleEmbedder):
-    """``IdleEmbedder`` whose query path gives up on a busy embedder: ``embed_query_bounded`` returns None
-    when a background batch still holds it after ``wait`` seconds, so a search falls back to BM25."""
+    """``IdleEmbedder`` whose queries do not wait for document batches: they run on the model's second session
+    (``inner.twin()``). A model without one shares its session; then ``embed_query_bounded`` returns None when a
+    batch still holds it after ``wait`` seconds, and the search falls back to BM25."""
+
+    def __init__(self, inner: Any, **idle: Any):
+        super().__init__(inner, **idle)
+        twin = getattr(inner, "twin", None)
+        self._queries = IdleEmbedder(twin(), **idle) if twin is not None else None
+
+    @property
+    def loaded(self) -> bool:
+        return super().loaded or (self._queries is not None and self._queries.loaded)
+
+    def embed_query(self, text: str) -> list[float]:
+        return super().embed_query(text) if self._queries is None else self._queries.embed_query(text)
 
     def embed_query_bounded(self, text: str, wait: float = QUERY_WAIT) -> list[float] | None:
-        if not self._lock.acquire(timeout=wait):
+        owner = self._queries or self
+        if not owner._lock.acquire(timeout=wait):
             return None
         try:
-            self._loaded = True
-            try:
-                return self.inner.embed_query(text)
-            finally:
-                self._last = self._now()
+            owner._loaded = True
+            return owner.inner.embed_query(text)
         finally:
-            self._lock.release()
+            owner._last = owner._now()
+            owner._lock.release()
+
+    def unload(self) -> None:
+        super().unload()
+        if self._queries is not None:
+            self._queries.unload()
+
+    def check_idle(self) -> bool:
+        documents = super().check_idle()
+        return (self._queries is not None and self._queries.check_idle()) or documents
 
 
 class Embedder(Protocol):
@@ -178,6 +199,10 @@ class OnnxEmbedder:
 
     def embed_query(self, text: str) -> list[float]:
         return self._embed([self.spec.query_prefix + text])[0]
+
+    def twin(self) -> "OnnxEmbedder":
+        """The same model with its own session (about 0.5 GB when loaded)."""
+        return OnnxEmbedder(self.spec, self.folder)
 
     def unload(self) -> None:
         with self._lock:

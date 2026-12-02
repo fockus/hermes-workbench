@@ -41,7 +41,7 @@ __all__ = ["BATCH", "IndexOutdated", "Indexer", "Report", "SESSION_KINDS", "SUMM
            "day", "message_chunks"]
 
 SUMMARY_KINDS = ("session_summary", "compaction")
-BATCH = 16  # texts per embed call: bounds the padded ONNX batch
+BATCH = 1  # texts per embed call: on CPU a larger batch is no faster per text (1.1 s each) and only pads
 
 
 def _turn(m: Mapping[str, Any] | Sequence[Any], now: float) -> tuple[str, str, float]:
