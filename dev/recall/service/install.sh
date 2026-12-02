@@ -67,5 +67,10 @@ agents="$HOME/Library/LaunchAgents"
 mkdir -p "$agents" "$hermes_home/recall/logs"
 "${render[@]}" "$agents/$label.plist" "${values[@]}"
 launchctl bootout "gui/$UID/$label" 2>/dev/null || true
-launchctl bootstrap "gui/$UID" "$agents/$label.plist"
+# bootout returns before the old process is gone, and bootstrap fails until it is
+for attempt in {1..15}; do
+  launchctl bootstrap "gui/$UID" "$agents/$label.plist" 2>/dev/null && break
+  (( attempt < 15 )) || { echo "install.sh: launchctl could not start $label" >&2; exit 1; }
+  sleep 2
+done
 echo "install.sh: $label installed on 127.0.0.1:$port ($agents/$label.plist)" >&2
