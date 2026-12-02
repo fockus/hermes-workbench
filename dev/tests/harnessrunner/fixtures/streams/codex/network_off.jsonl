@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a1f5f0-8024-79c1-8dcf-a1b8ab6aa682"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \"curl -sS -o /dev/null -w '%{http_code}' https://example.com\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \"curl -sS -o /dev/null -w '%{http_code}' https://example.com\"","aggregated_output":"curl: (6) Could not resolve host: example.com\n000","exit_code":6,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"curl: (6) Could not resolve host: example.com\n000"}}
+{"type":"turn.completed","usage":{"input_tokens":62215,"cached_input_tokens":38016,"cache_write_input_tokens":0,"output_tokens":70,"reasoning_output_tokens":0}}

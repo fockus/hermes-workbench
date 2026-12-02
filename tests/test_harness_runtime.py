@@ -139,21 +139,20 @@ class WorkbenchHarnessRunnerTest(unittest.TestCase):
 
 
 class CatalogTest(unittest.TestCase):
-    def test_catalog_entry_is_separate_and_not_in_full_selection(self):
+    def test_one_source_ships_as_runtime_and_as_plugin_that_is_not_activated(self):
         m = runpy.run_path(str(ROOT / "plugin-pack/install.py"))
         cat = m["CAT"]
-        regs = json.dumps(cat["registrations"], sort_keys=True)
         entry = next(
             e
             for e in cat["separate"]["standalone-runtime"]
             if e.get("name") == "harness-runner"
         )
         self.assertEqual(entry["path"], "standalone/harness-runner")
-        self.assertNotIn("harness-runner", regs)
-        self.assertNotIn("standalone/harness-runner", regs)
+        plugin = m["ROWS"]["harness-runner"]
+        self.assertEqual(plugin["path"], entry["path"] + "/harnessrunner")
+        self.assertEqual(plugin["state"], "not-enabled")
         sel = m["BASE"]["full_selection"]()["plugins_requested_without_enable"]
-        self.assertEqual(len(sel), 26)
-        self.assertNotIn("harness-runner", sel)
+        self.assertIn("harness-runner", sel)
 
 
 class InstallHarnessRuntimeTest(unittest.TestCase):

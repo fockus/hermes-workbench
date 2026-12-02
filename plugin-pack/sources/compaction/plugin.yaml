@@ -1,0 +1,6 @@
+name: compaction
+version: "1.0.0"
+description: "Quality context engine over the stock compressor (select with context.engine: quality) and the large tool-output spill folder."
+author: fockus
+provides_hooks:
+  - transform_tool_result

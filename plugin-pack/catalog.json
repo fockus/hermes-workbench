@@ -776,6 +776,16 @@
       "python_dependencies": []
     },
     {
+      "name": "compaction",
+      "state": "not-enabled",
+      "version": "1.0.0",
+      "license": "owner-authored; no new license granted",
+      "channel": "packaged",
+      "path": "sources/compaction",
+      "requirements": "Context engine over the stock compressor plus a large tool-output spill folder. Needs context.engine: quality after enabling; it registers nothing when the host compressor differs from the one it was built against. Its live quality gate has not passed yet.",
+      "python_dependencies": []
+    },
+    {
       "name": "covsift",
       "state": "enabled",
       "version": "1.0.0",
@@ -811,6 +821,16 @@
         "scipy>=1.18.1,<2",
         "openpyxl>=3.1.5,<4"
       ]
+    },
+    {
+      "name": "harness-runner",
+      "state": "not-enabled",
+      "version": "0.1.0",
+      "license": "owner-authored; no new license granted",
+      "channel": "packaged",
+      "path": "standalone/harness-runner/harnessrunner",
+      "requirements": "Same code as the standalone Harnessrunner, registered as a Hermes plugin: harness_* tools and `hermes harness doctor`. Subagents reach external harnesses only when it is enabled. Needs separately installed and signed-in CLIs.",
+      "python_dependencies": []
     },
     {
       "name": "heartbeat",
@@ -1768,9 +1788,9 @@
       "tree": "296acbe620937157547a7bb725da67a3c57e7bb9"
     },
     "subagents": {
-      "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
+      "commit": "f53fa758cb6660c828e39c7a76f988a6f52be3ef",
       "source_directory": "subagents",
-      "tree": "d47de026980d65e598796d6cb1a7bb8fcf124473"
+      "tree": "4ef639bbe1fdcfc15a3ff898a04400e3467d5e85"
     },
     "recall": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
@@ -1870,6 +1890,7 @@
         "harnessrunner/outcome.py",
         "harnessrunner/ownership.py",
         "harnessrunner/pi-uc.ts",
+        "harnessrunner/plugin.yaml",
         "harnessrunner/prepare.py",
         "harnessrunner/process.py",
         "harnessrunner/process_exit.py",
@@ -1888,6 +1909,11 @@
         "harnessrunner/ucbridge.py",
         "scripts/uc"
       ]
+    },
+    "compaction": {
+      "commit": "f53fa758cb6660c828e39c7a76f988a6f52be3ef",
+      "source_directory": "compaction/plugin",
+      "tree": "41cb80f7fb21ca6d89666d35f848d05ee8f7396f"
     }
   }
 }

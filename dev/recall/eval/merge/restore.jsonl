@@ -1,0 +1,13 @@
+{"index": "default", "ref": "strong.md", "text": "restore restore restore restore"}
+{"index": "shared-wiki", "ref": "weak.md", "text": "restore a b c"}
+{"index": "shared-wiki", "ref": "w00.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w01.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w02.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w03.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w04.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w05.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w06.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w07.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w08.md", "text": "x y z w"}
+{"index": "shared-wiki", "ref": "w09.md", "text": "x y z w"}
+{"query": "restore", "answer": "strong.md"}

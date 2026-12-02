@@ -1,0 +1,30 @@
+{"question": "how do we roll back a failed deploy", "source": "deploy-runbook.md"}
+{"question": "which port does the staging proxy listen on", "source": "staging.md"}
+{"question": "what is the retry limit for the payment webhook", "source": "payments.md"}
+{"question": "where are nightly backups stored", "source": "backups.md"}
+{"question": "who approves schema migrations", "source": "migrations.md"}
+{"question": "how long are access logs kept", "source": "retention.md"}
+{"question": "what timezone do cron jobs use", "source": "cron.md"}
+{"question": "how to rotate the signing key", "source": "keys.md"}
+{"question": "which python version does the worker run", "source": "worker.md"}
+{"question": "what is the cache ttl for search results", "source": "search-cache.md"}
+{"question": "how do I reproduce the flaky upload test", "source": "testing.md"}
+{"question": "what was decided about the queue library", "source": "decisions.md"}
+{"question": "where is the feature flag for dark mode", "source": "flags.md"}
+{"question": "how many replicas does the api have", "source": "capacity.md"}
+{"question": "what is the on-call escalation order", "source": "oncall.md"}
+{"question": "which region hosts the primary database", "source": "database.md"}
+{"question": "how to add a new locale", "source": "i18n.md"}
+{"question": "what does error code e42 mean", "source": "errors.md"}
+{"question": "where are the design mockups for onboarding", "source": "onboarding.md"}
+{"question": "what is the release branch naming rule", "source": "releases.md"}
+{"question": "how do we tag docker images", "source": "images.md"}
+{"question": "what is the max upload size", "source": "uploads.md"}
+{"question": "which metrics trigger the latency alert", "source": "alerts.md"}
+{"question": "how to run the importer locally", "source": "importer.md"}
+{"question": "what is the rate limit for public endpoints", "source": "rate-limits.md"}
+{"question": "why did we drop the old auth provider", "source": "decisions.md"}
+{"question": "where is the vendor contract summary", "source": "vendors.md"}
+{"question": "how to clear a stuck job", "source": "jobs.md"}
+{"question": "what is the naming rule for buckets", "source": "storage.md"}
+{"question": "when was the last disaster recovery drill", "source": "dr-drill.md"}

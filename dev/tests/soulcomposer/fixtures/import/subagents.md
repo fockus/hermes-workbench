@@ -1,0 +1,44 @@
+<!-- orchestrator:start -->
+## Orchestrator
+
+- Step 01: hand the task to the member whose zone owns it, then wait for its report number 01.
+- Step 02: hand the task to the member whose zone owns it, then wait for its report number 02.
+- Step 03: hand the task to the member whose zone owns it, then wait for its report number 03.
+- Step 04: hand the task to the member whose zone owns it, then wait for its report number 04.
+- Step 05: hand the task to the member whose zone owns it, then wait for its report number 05.
+- Step 06: hand the task to the member whose zone owns it, then wait for its report number 06.
+- Step 07: hand the task to the member whose zone owns it, then wait for its report number 07.
+- Step 08: hand the task to the member whose zone owns it, then wait for its report number 08.
+- Step 09: hand the task to the member whose zone owns it, then wait for its report number 09.
+- Step 10: hand the task to the member whose zone owns it, then wait for its report number 10.
+- Step 11: hand the task to the member whose zone owns it, then wait for its report number 11.
+- Step 12: hand the task to the member whose zone owns it, then wait for its report number 12.
+- Step 13: hand the task to the member whose zone owns it, then wait for its report number 13.
+- Step 14: hand the task to the member whose zone owns it, then wait for its report number 14.
+- Step 15: hand the task to the member whose zone owns it, then wait for its report number 15.
+- Step 16: hand the task to the member whose zone owns it, then wait for its report number 16.
+- Step 17: hand the task to the member whose zone owns it, then wait for its report number 17.
+- Step 18: hand the task to the member whose zone owns it, then wait for its report number 18.
+- Step 19: hand the task to the member whose zone owns it, then wait for its report number 19.
+- Step 20: hand the task to the member whose zone owns it, then wait for its report number 20.
+- Step 21: hand the task to the member whose zone owns it, then wait for its report number 21.
+- Step 22: hand the task to the member whose zone owns it, then wait for its report number 22.
+- Step 23: hand the task to the member whose zone owns it, then wait for its report number 23.
+- Step 24: hand the task to the member whose zone owns it, then wait for its report number 24.
+- Step 25: hand the task to the member whose zone owns it, then wait for its report number 25.
+- Step 26: hand the task to the member whose zone owns it, then wait for its report number 26.
+- Step 27: hand the task to the member whose zone owns it, then wait for its report number 27.
+- Step 28: hand the task to the member whose zone owns it, then wait for its report number 28.
+- Step 29: hand the task to the member whose zone owns it, then wait for its report number 29.
+- Step 30: hand the task to the member whose zone owns it, then wait for its report number 30.
+- Step 31: hand the task to the member whose zone owns it, then wait for its report number 31.
+- Step 32: hand the task to the member whose zone owns it, then wait for its report number 32.
+- Step 33: hand the task to the member whose zone owns it, then wait for its report number 33.
+- Step 34: hand the task to the member whose zone owns it, then wait for its report number 34.
+- Step 35: hand the task to the member whose zone owns it, then wait for its report number 35.
+- Step 36: hand the task to the member whose zone owns it, then wait for its report number 36.
+- Step 37: hand the task to the member whose zone owns it, then wait for its report number 37.
+- Step 38: hand the task to the member whose zone owns it, then wait for its report number 38.
+- Step 39: hand the task to the member whose zone owns it, then wait for its report number 39.
+- Step 40: hand the task to the member whose zone owns it, then wait for its report number 40.
+<!-- orchestrator:end -->

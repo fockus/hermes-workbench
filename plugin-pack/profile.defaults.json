@@ -64,6 +64,8 @@
     }
   },
   "unlisted": [
+    "compaction",
+    "harness-runner",
     "meeting-context",
     "qyp-delegate",
     "reminder-actions"

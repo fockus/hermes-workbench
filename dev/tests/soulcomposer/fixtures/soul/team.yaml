@@ -1,0 +1,12 @@
+members:
+  - profile: default
+    role: lead
+    zone: planning
+    host: mac
+    bricks: [identity, provider:memory-bank, working]
+  - profile: coder
+    role: coder
+    zone: code
+    reports_to: default
+    host: mac
+    bricks: [identity, coder, working]
