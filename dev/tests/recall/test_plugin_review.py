@@ -121,5 +121,6 @@ def test_the_scope_reads_the_home_of_the_profile_captured_at_register(work, tmp_
 def test_the_manifest_names_the_hooks_and_a_config_schema():
     manifest = yaml.safe_load((Path(plugin_pkg.__file__).parent / "plugin.yaml").read_text())
     assert set(manifest["provides_hooks"]) == {"pre_llm_call", "post_llm_call", "post_compaction", "on_session_finalize", "on_session_delete"}
-    assert "config" not in manifest and set(manifest["config_schema"]) == {"service_url", "wiki_runtime_root"}
+    assert "config" not in manifest and set(manifest["config_schema"]) == {
+        "service_url", "wiki_runtime_root", "keeper_schedule", "keeper_deliver"}
     assert all(isinstance(spec, dict) and "default" in spec for spec in manifest["config_schema"].values())
