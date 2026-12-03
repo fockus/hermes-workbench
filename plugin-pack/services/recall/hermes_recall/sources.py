@@ -8,7 +8,11 @@ Locations (as the memory-bank plugin's ``resolve_bank``, restated in the contrac
   ``projects.db`` has its bank in ``<folder>/.memory-bank`` when a folder has one, else in
   ``<profile home>/projects/<slug>/.memory-bank``, and its wiki in ``<profile home>/projects/<slug>/llm-wiki``;
 * the shared wiki ``home/llm-wiki`` belongs to ``default`` only (scope ``wiki:shared``, index ``shared-wiki``);
-* a wiki is its ``wiki/**/*.md`` pages and its ``raw/**/*.md|*.txt`` sources; a bank is ``**/*.md``.
+* a wiki is its ``wiki/**/*.md`` pages and its ``raw/**/*.md|*.txt`` sources; a bank is ``**/*.md``. A page whose
+  front matter says ``recall: off`` (a superseded card, a generated table of contents) is not searched;
+* ``<profile home>/llm-wiki/descriptions/*.md`` describe other sources: the front matter line ``describes: <ref>``
+  names the session id or file path, and the description is indexed under that ref (kind ``description``). It is
+  never a hit; it leads search to the passage of its source (search._described).
 
 A file whose real path leaves its root (a symlink out of the bank or wiki) is skipped. Sessions hold
 user messages and final assistant replies (no tool messages, no assistant message carrying tool
@@ -60,8 +64,8 @@ class Scope:
 
 @dataclass(frozen=True)
 class Doc:
-    kind: str  # "memory_bank" or "wiki" (design Hit.source)
-    ref: str  # str(path)
+    kind: str  # "memory_bank", "wiki" (design Hit.source) or "description"
+    ref: str  # str(path); of a description, the ref it describes
     path: Path
     scope: str  # "project:<slug>", "general" or "wiki:shared"
     project_id: str | None
@@ -140,8 +144,35 @@ def _files(root: Path, suffixes: tuple[str, ...] = (".md",)) -> list[Path]:
     return out
 
 
+def front_matter(text: str) -> tuple[dict[str, str], str]:
+    """``(top-level "key: value" lines, text with the front matter blanked)``: line numbers stay those of the file."""
+    if not text.startswith("---\n"):
+        return {}, text
+    head, closed, body = text[4:].partition("\n---\n")
+    if not closed:
+        return {}, text
+    fields = dict(line.split(": ", 1) for line in head.split("\n") if ": " in line and not line[0].isspace())
+    return fields, "\n" * (head.count("\n") + 3) + body
+
+
+def _head(path: Path) -> dict[str, str]:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            return front_matter(fh.read(65536))[0] if fh.read(4) == "---\n" and not fh.seek(0) else {}
+    except OSError:
+        return {}  # listed all the same: the reader reports it
+
+
 def _wiki(root: Path) -> list[Path]:
-    return _files(root / "wiki") + _files(root / "raw", (".md", ".txt"))
+    pages = [p for p in _files(root / "wiki") if _head(p).get("recall") != "off"]
+    return pages + _files(root / "raw", (".md", ".txt"))
+
+
+def _descriptions(profile_home: Path) -> list[Doc]:
+    """One description per described ref (the last file wins a tie)."""
+    found = {ref: path for path in _files(profile_home / "llm-wiki" / "descriptions")
+             if (ref := _head(path).get("describes"))}
+    return [Doc("description", ref, path, "general", None) for ref, path in found.items()]
 
 
 def documents(home: Path, profile: str) -> list[Doc] | None:
@@ -161,6 +192,7 @@ def documents(home: Path, profile: str) -> list[Doc] | None:
         for bank in banks or [ph / "projects" / slug / _BANK]:
             docs += [Doc("memory_bank", str(p), p, scope, slug) for p in _files(bank)]
         docs += [Doc("wiki", str(p), p, scope, slug) for p in _wiki(ph / "projects" / slug / "llm-wiki")]
+    docs += _descriptions(ph)
     if profile == "default":
         docs += [Doc("wiki", str(p), p, SHARED, None) for p in _wiki(home / "llm-wiki")]
     return docs
@@ -208,6 +240,11 @@ def session_ids(profile_home: Path) -> set[str] | None:
     db = Path(profile_home) / "state.db"
     rows = _read(db, "SELECT id FROM sessions") if db.is_file() else None
     return None if rows is None else {sid for (sid,) in rows}
+
+
+def session_origins(profile_home: Path) -> dict[str, str]:
+    """Session id -> where it was held (``cli``, ``telegram``, ``subagent``, ...)."""
+    return {sid: origin or "" for sid, origin in _read(Path(profile_home) / "state.db", "SELECT id, source FROM sessions") or []}
 
 
 def session_project(profile_home: Path, session_id: str) -> str | None:

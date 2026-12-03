@@ -19,6 +19,10 @@ from typing import Any, Callable
 
 from . import attachments, frame, scope, state_db, status_cmd, summaries, topic_shift
 from .client import Client, Unavailable
+from .keeper import cli as keeper_cli
+from .keeper.tool import ROUTING as CARD_ROUTING
+from .keeper.tool import SCHEMA as CARD_SCHEMA
+from .keeper.tool import CardTool
 
 log = logging.getLogger(__name__)
 DEFAULT_URL = ""
@@ -294,10 +298,21 @@ class Recall:
         return status_cmd.render(self.client)
 
 
+def _register_keeper(ctx: Any, recall: Recall) -> None:
+    cards = CardTool(recall.home, recall._scope, lambda text: ctx.redact_text(text, force=True))
+    ctx.register_tool(name="memory_card", toolset="recall", schema=CARD_SCHEMA, handler=cards.handle)
+    ctx.register_system_prompt_section("memory-cards", CARD_ROUTING, max_chars=1500)
+    if callable(getattr(ctx, "register_cli_command", None)):  # an older host without it keeps the tools
+        keeper_cli.register_tasks(ctx)
+        ctx.register_cli_command("recall", keeper_cli.HELP, keeper_cli.setup,
+                                 lambda args: keeper_cli.handle(args, ctx, recall.home, recall.client, recall.profile))
+
+
 def register(ctx: Any) -> None:
     recall = Recall(ctx)
     ctx.register_tool(name="recall_search", toolset="recall", schema=SCHEMA, handler=recall.search_tool)
     summaries.register_task(ctx)
+    _register_keeper(ctx, recall)
     ctx.register_system_prompt_section("recall-routing", ROUTING, max_chars=1500)
     ctx.register_command("recall", recall.command, description="Recall service status", args_hint="status")
     for hook in ("pre_llm_call", "post_llm_call", "post_compaction", "on_session_finalize", "on_session_delete"):

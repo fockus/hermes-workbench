@@ -30,14 +30,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
 from hermes_recall import sources
-from hermes_recall.chunker import TITLE_CHARS, Chunk, chunk_document, is_binary
+from hermes_recall.chunker import TITLE_CHARS, Chunk, ChunkResult, chunk_document, is_binary
 from hermes_recall.indexer_secrets import INCOMPLETE, SecretsUnavailable, clear_incomplete, owner_scope
 from hermes_recall.store import Source
 
 if TYPE_CHECKING:
     from hermes_recall.indexer import Indexer
 
-FILE_KINDS = ("memory_bank", "wiki")
+FILE_KINDS = ("memory_bank", "wiki", "description")
 SESSION_KINDS = ("session", "session_summary", "compaction")
 
 
@@ -96,6 +96,13 @@ def _chunks(kind: str, scope: str, docs: Iterable[tuple[str, float, str]]) -> li
     return out
 
 
+def document_chunks(doc: sources.Doc, data: bytes | str, mtime: float) -> ChunkResult:
+    sections = {"min_section": 0} if doc.kind == "description" else {}  # one vector per described topic
+    if isinstance(data, str) and doc.kind != "memory_bank":
+        data = sources.front_matter(data)[1]
+    return chunk_document(data, source=doc.kind, ref=label(doc.ref), date=day(mtime), scope=doc.scope, **sections)
+
+
 def label(ref: str) -> str:
     """A document's path inside its bank or wiki: the folders above it are the same words in every chunk."""
     for root in ("/.memory-bank/", "/llm-wiki/"):
@@ -141,6 +148,9 @@ def _reconcile(indexer: "Indexer", profile: str) -> Report:
         name = _index_name(profile, doc)
         if name not in seen:
             continue  # an index this pass skips or does not build
+        if doc.kind == "description" and not indexer.index(name).rows(
+                "SELECT 1 FROM sources WHERE ref = ? AND kind != 'description'", (doc.ref,)):
+            continue  # what it described was deleted: the description goes with it
         try:
             raw = doc.path.read_bytes()
             mtime = doc.path.stat().st_mtime
@@ -156,7 +166,7 @@ def _reconcile(indexer: "Indexer", profile: str) -> Report:
                       "AND project_id IS ?", (doc.kind, doc.ref, digest, doc.scope, doc.project_id)):
             report.unchanged += 1
             continue
-        result = chunk_document(raw if is_binary(raw) else _redact(raw.decode("utf-8")), source=doc.kind, ref=label(doc.ref), date=day(mtime), scope=doc.scope)
+        result = document_chunks(doc, raw if is_binary(raw) else _redact(raw.decode("utf-8")), mtime)
         source = Source(doc.kind, doc.ref, doc.scope, doc.project_id, sources.machine(), digest, mtime)
         index.put_source(source, result.chunks, note=result.note).result()
         report.indexed += 1
@@ -165,7 +175,7 @@ def _reconcile(indexer: "Indexer", profile: str) -> Report:
         return report
     for name in names:
         index = indexer.index(name)
-        for kind, ref in index.rows("SELECT kind, ref FROM sources WHERE kind IN (?, ?)", FILE_KINDS):
+        for kind, ref in index.rows("SELECT kind, ref FROM sources WHERE kind IN (?, ?, ?)", FILE_KINDS):
             if (kind, ref) not in seen[name]:
                 index.delete_source(kind, ref).result()
                 report.removed += 1

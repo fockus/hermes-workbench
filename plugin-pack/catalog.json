@@ -1029,11 +1029,11 @@
     {
       "name": "recall",
       "state": "enabled",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "license": "owner-authored; no new license granted",
       "channel": "packaged",
       "path": "sources/recall",
-      "requirements": "Standalone plugin with recall_search and hooks. No default service URL. Set an explicitly isolated loopback service; capture/index only operator-authorized new data; semantic mode needs licensed models.",
+      "requirements": "Standalone plugin with recall_search and hooks. No default service URL. Set an explicitly isolated loopback service; capture/index only operator-authorized new data; semantic mode needs licensed models. Memory keeper (`hermes recall install-keeper`) is a separate opt-in: it sends redacted new chats and notes to the two models of auxiliary.memory_extract and auxiliary.memory_judge.",
       "python_dependencies": []
     },
     {
@@ -1799,6 +1799,8 @@
       "working_tree_edits": [
         "__init__.py",
         "client.py",
+        "frame.py",
+        "keeper/",
         "plugin.yaml"
       ]
     },

@@ -103,6 +103,7 @@ def _cut(text: str, limit: int) -> str:
 
 
 def chunk_document(data: bytes | str, *, source: str, ref: str, date: str, scope: str, title: str = "",
+                   min_section: int = MIN_SECTION,
                    max_tokens: int = MAX_TOKENS, overlap: float = OVERLAP, cap: int = CAP) -> ChunkResult:
     """Chunks of ``data`` (bytes are decoded as UTF-8; binary input yields no chunks and a note)."""
     if isinstance(data, bytes):
@@ -118,7 +119,7 @@ def chunk_document(data: bytes | str, *, source: str, ref: str, date: str, scope
     if title or _ANY_HEADING.search(data):
         budget = max(1, budget - CRUMB_TOKENS)
     tail_budget = max(1, int(budget * overlap))
-    groups = _pack(_units(data, tail_budget, budget), budget, tail_budget, title)
+    groups = _pack(_units(data, tail_budget, budget), budget, tail_budget, title, min_section)
     chunks = [Chunk(n, lines, head, text) for n, (lines, text) in enumerate(groups[:cap])]
     note = None
     if len(groups) > cap:
@@ -176,12 +177,13 @@ def _pieces(line: str, piece: int) -> list[str]:
     return out
 
 
-def _pack(units: list[_Unit], budget: int, tail_budget: int, title: str = "") -> list[tuple[str, str]]:
+def _pack(units: list[_Unit], budget: int, tail_budget: int, title: str = "",
+          min_section: int = MIN_SECTION) -> list[tuple[str, str]]:
     groups: list[tuple[str, str]] = []
     current: list[_Unit] = []
     size = 0
     for unit in units:
-        section = unit.heading and sum(u.tokens for u in current if not u.heading) >= MIN_SECTION
+        section = unit.heading and sum(u.tokens for u in current if not u.heading) >= max(1, min_section)
         if current and (section or size + unit.tokens > budget):
             _emit(current, groups, title)
             current = [] if unit.heading else _tail(current, tail_budget, budget - unit.tokens)

@@ -33,10 +33,10 @@ from typing import Callable, Sequence
 import numpy as np
 
 from hermes_recall import embedders, sources
-from hermes_recall.chunker import chunk_document
+from hermes_recall.chunker import is_binary
 from hermes_recall.eval_calibrate import calibrate, hermes_home, read_jsonl, write_json
 from hermes_recall.indexer import BATCH
-from hermes_recall.indexer_reconcile import label, day, message_chunks, turn_chunks
+from hermes_recall.indexer_reconcile import document_chunks, message_chunks, turn_chunks
 from hermes_recall.store import Index, Source, open_index
 
 TOP = 5
@@ -62,7 +62,7 @@ def build_corpus(home: Path, profile: str, idx: Index) -> None:
             raw, mtime = doc.path.read_bytes(), doc.path.stat().st_mtime
         except OSError as exc:
             raise CorpusError("cannot read %s: %s" % (doc.path, exc)) from exc
-        result = chunk_document(raw, source=doc.kind, ref=label(doc.ref), date=day(mtime), scope=doc.scope)
+        result = document_chunks(doc, raw if is_binary(raw) else raw.decode("utf-8"), mtime)
         idx.put_source(Source(doc.kind, doc.ref, doc.scope, doc.project_id, "eval", "", mtime), result.chunks).result()
     profile_home = sources.profiles(home).get(profile)
     for session in sources.sessions(profile_home) if profile_home else []:

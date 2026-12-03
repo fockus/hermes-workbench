@@ -1,8 +1,8 @@
 name: recall
-version: "0.1.0"
-description: "hermes-recall: search past sessions, Memory Bank notes and the LLM Wiki by meaning through the local recall service (recall_search, /recall status)."
+version: "0.2.0"
+description: "hermes-recall: search past sessions, Memory Bank notes and the LLM Wiki by meaning through the local recall service (recall_search, /recall status), and keep memory cards (memory_card, hermes recall keep)."
 author: fockus
-provides_tools: [recall_search]
+provides_tools: [recall_search, memory_card]
 provides_hooks: [pre_llm_call, post_llm_call, post_compaction, on_session_finalize, on_session_delete]
 # Read through ctx.get_config; an unset key takes the default shown here. Nothing is enabled by this file.
 config_schema:
@@ -14,3 +14,11 @@ config_schema:
     type: string
     default: ""
     description: "Root of the LLM Wiki runtime the service indexes; empty uses the service default."
+  keeper_schedule:
+    type: string
+    default: "0 9,21 * * *"
+    description: "Cron schedule of the memory keeper; applied by `hermes recall install-keeper`."
+  keeper_deliver:
+    type: string
+    default: "local"
+    description: "Where the keeper's digest goes: a stock cron target such as telegram:<chat id>; local keeps it on disk."

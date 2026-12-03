@@ -225,7 +225,7 @@ def _filter_sql(allowed: set[str] | None, source: str | None = None, since: str 
                 compactions: bool | None = None) -> tuple[str, list[str]]:
     """The SQL of the scope set and of the source and since filters over ``chunks c JOIN sources s``. They cut
     inside each channel's query: filtering a finished top list would lose every match ranked below it."""
-    where, args = "", []
+    where, args = " AND s.kind != 'description'", []
     if allowed is not None:
         where += " AND s.scope IN (%s)" % ",".join("?" * len(allowed))
         args += sorted(allowed)
@@ -347,16 +347,41 @@ def _dense(idx, model: str, qvec: np.ndarray, allowed: set[str] | None, **filter
         return []
     ids = np.asarray(ids)
     where, args = _filter_sql(allowed, **filters)
-    if where:
-        inside = {cid for (cid,) in idx.rows(
-            "SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE 1 = 1" + where, args)}
-        keep = np.fromiter((cid in inside for cid in ids), dtype=bool, count=len(ids))
-        ids, mat = ids[keep], mat[keep]
+    inside = {cid for (cid,) in idx.rows(
+        "SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE 1 = 1" + where, args)}
+    keep = np.fromiter((cid in inside for cid in ids), dtype=bool, count=len(ids))
+    ids, mat = ids[keep], mat[keep]
     if not len(ids):
         return []
-    norms = np.linalg.norm(mat, axis=1) * (np.linalg.norm(qvec) or 1.0)
-    cosine = (mat @ qvec) / np.where(norms == 0, 1.0, norms)
+    norms = np.linalg.norm(mat, axis=1)
+    mat, qvec = mat / np.where(norms == 0, 1.0, norms)[:, None], qvec / (np.linalg.norm(qvec) or 1.0)
+    cosine = mat @ qvec
+    _described(idx, model, qvec, ids, mat, cosine)
     return [(int(ids[i]), -float(cosine[i])) for i in np.argsort(-cosine, kind="stable")[:CANDIDATES]]
+
+
+def _described(idx, model: str, qvec: np.ndarray, ids: np.ndarray, mat: np.ndarray, cosine: np.ndarray) -> None:
+    """Raise ``cosine`` of the passages that the best matching descriptions lead to: a description speaks the
+    question's language where its source may not, and it votes with its own score for the passage of that source
+    closest to it. Only passages already in ``ids`` (inside the search's filters) gain."""
+    notes = idx.rows("SELECT s.ref, v.blob FROM vectors v JOIN chunks c ON c.id = v.chunk_id "
+                     "JOIN sources s ON s.id = c.source_id WHERE s.kind = 'description' AND v.model_id = ?", (model,))
+    if not notes:
+        return
+    vectors = np.stack([np.frombuffer(blob, dtype=np.float32) for _, blob in notes])
+    vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1), 1e-9)[:, None]
+    votes = vectors @ qvec
+    at = {int(cid): row for row, cid in enumerate(ids)}
+    passages: dict[str, list[int]] = {}
+    for cid, ref in idx.rows("SELECT c.id, s.ref FROM chunks c JOIN sources s ON s.id = c.source_id "
+                             "WHERE s.kind != 'description'"):
+        if cid in at:
+            passages.setdefault(ref, []).append(at[cid])
+    reachable = [i for i in np.argsort(-votes, kind="stable") if notes[i][0] in passages][:CANDIDATES]
+    for i in reachable:
+        rows = passages[notes[i][0]]
+        best = rows[int(np.argmax(mat[rows] @ vectors[i]))]
+        cosine[best] = max(cosine[best], votes[i])
 
 
 def _hit(cand: Candidate) -> Hit:
