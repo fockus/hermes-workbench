@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / 'plugin-pack'
 LAYOUT = {name: 'sources/' + name for name in
-          ('cache-monitor', 'codemode', 'data-toolkit', 'heartbeat', 'keep-going', 'subagents', 'workflows')} | {
+          ('agents-board', 'cache-monitor', 'codemode', 'data-toolkit', 'heartbeat', 'keep-going', 'subagents', 'workflows')} | {
     'soulcomposer': 'sources/soul-composer',
     'compaction/plugin': 'sources/compaction',
     'recall/plugin': 'sources/recall',

@@ -705,6 +705,16 @@
       "upstream_blobs_sha256": "b1cf0200252a73f18e0838d334359b7e00cfe004964a89e616ba00c1dd915428"
     },
     {
+      "name": "agents-board",
+      "state": "enabled",
+      "version": "0.4.0",
+      "license": "owner-authored; no new license granted",
+      "channel": "packaged",
+      "path": "sources/agents-board",
+      "requirements": "Local agent registry, P2P inbox and peek under the profile Memory Bank. No service, key or chat id copied: owner notifications are opt-in (delivery disabled by default) and the agents_* tools are platform-gated to local/tui. Board and inbox content is untrusted data.",
+      "python_dependencies": []
+    },
+    {
       "name": "autorag",
       "state": "disabled",
       "version": "1.0.0",
@@ -1782,6 +1792,12 @@
     ]
   },
   "source_provenance": {
+    "agents-board": {
+      "working_tree_edits": [
+        "plugin.yaml"
+      ],
+      "notes": "Owner-authored; vendored from the accepted live plugin tree, which has no upstream Git repository or commit. The repo copy is 0.4.0 with the reworked safe defaults (owner notifications opt-in, agents tools platform-gated to local/tui); the live tree remains 0.3.0 until the host deploy, so only the plugin.yaml version line/comment differs (AGR-002-style documented divergence)."
+    },
     "codemode": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
       "source_directory": "codemode",

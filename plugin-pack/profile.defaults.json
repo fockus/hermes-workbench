@@ -1,6 +1,7 @@
 {
   "plugins": {
     "enabled": [
+      "agents-board",
       "board-insights",
       "cache-monitor",
       "codemode",

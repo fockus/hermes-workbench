@@ -1,19 +1,19 @@
 # Плагины профиля default
 
-Pack охватывает **94 регистрации** при pin Hermes `caafe5389ae585ef77387a962aee05b1bcf17029` (`v0.23.3`). В [каталоге](catalog.json) указаны имя, состояние, версия, источник, pin или Git blob и внешние требования **для каждой записи**. Он описывает состав, не успешное исполнение.
+Pack охватывает **95 регистраций** при pin Hermes `caafe5389ae585ef77387a962aee05b1bcf17029` (`v0.23.3`). В [каталоге](catalog.json) указаны имя, состояние, версия, источник, pin или Git blob и внешние требования **для каждой записи**. Он описывает состав, не успешное исполнение.
 
 | Поставка | Записей | Что получает пользователь |
 |---|---:|---|
 | С закреплённым host | 63 | Штатные реализации, проверяемые по пути и blob манифеста. 58 включены штатно, 5 не активированы. Переустановка копий не нужна. |
 | Установка с upstream | 18 | 12 записей каталога Hermes, пять плагинов форка `oshapovalovmail-dot/hermes-agent` и исходный hook `rtk-rewrite`. Весь пакет по конкретному SHA; не переписанные заглушки. |
-| Собственные пакеты | 11 | `cache-monitor`, `codemode`, `compaction`, `data-toolkit`, `harness-runner`, `heartbeat`, `keep-going`, `recall`, `soul-composer`, `subagents`, `workflows`. Исполняемые исходники и общие шаблоны из проверенного Git-дерева, без содержимого профиля. |
+| Собственные пакеты | 12 | `agents-board`, `cache-monitor`, `codemode`, `compaction`, `data-toolkit`, `harness-runner`, `heartbeat`, `keep-going`, `recall`, `soul-composer`, `subagents`, `workflows`. Исполняемые исходники и общие шаблоны из проверенного дерева (Git-снимок или принятое живое дерево), без содержимого профиля. |
 | Исходные варианты базовых плагинов | 2 | Нативные `llm-wiki` и `memory-bank` с исходным skill/guard и соответствующими изменениями runtime. Не путать с адаптированными версиями базового Workbench. |
 
-Для внешней части исходные флаги: **20 включены, 6 отключены явно, 5 установлены без активации**. Полный список — [profile.defaults.json](profile.defaults.json). Шесть явно отключённых — `agentmemory`, `autorag`, `claude-subscription-directsdk-experimental`, `hermes-teammates`, `openviking`, `project-memory-bank`. Никогда не включаем `meeting-context`, `qyp-delegate`, `reminder-actions` лишь потому, что их установили. Включение плагина не даёт сервису ключ или права на документы.
+Для внешней части исходные флаги: **21 включены, 6 отключены явно, 5 установлены без активации**. Полный список — [profile.defaults.json](profile.defaults.json). Шесть явно отключённых — `agentmemory`, `autorag`, `claude-subscription-directsdk-experimental`, `hermes-teammates`, `openviking`, `project-memory-bank`. Никогда не включаем `meeting-context`, `qyp-delegate`, `reminder-actions` лишь потому, что их установили. Включение плагина не даёт сервису ключ или права на документы.
 
 ## Установка
 
-Для единой новой установки используйте `python3.14 -IB install.py --prefix "$WB" --full-profile --with-tui --with-executors` из корня Workbench на macOS. Из 31 внешней регистрации эта команда запрашивает 28 с `--no-enable`; 63 штатные регистрации повторно не устанавливаются. Это не отчёт об активации. Пакет выбирает `$WB/profile` и `$WB/home` по receipt; launcher — `$WB/workbench`. В этом режиме подмена на `--profile pack` или `--profile base` запрещена, а `omh`, `soul-composer` и `workflows` удерживаются вне активного профиля (скан `caution`). `prepare-runtimes` уже выполнен основной командой; не повторяйте его. Примеры отдельного pack-профиля ниже относятся **только к прежней базовой установке без `--full-profile`**.
+Для единой новой установки используйте `python3.14 -IB install.py --prefix "$WB" --full-profile --with-tui --with-executors` из корня Workbench на macOS. Из 32 внешних регистраций эта команда запрашивает 29 с `--no-enable`; 63 штатные регистрации повторно не устанавливаются. Это не отчёт об активации. Пакет выбирает `$WB/profile` и `$WB/home` по receipt; launcher — `$WB/workbench`. В этом режиме подмена на `--profile pack` или `--profile base` запрещена, а `omh`, `soul-composer` и `workflows` удерживаются вне активного профиля (скан `caution`). `prepare-runtimes` уже выполнен основной командой; не повторяйте его. Примеры отдельного pack-профиля ниже относятся **только к прежней базовой установке без `--full-profile`**.
 
 Нужен существующий отдельный Workbench `base` или `tui`; для Workflows — Node из TUI или отдельно установленный в `tool-bin`. Используйте **свежий prefix** для полного набора: каталог и venv принадлежат этому Workbench. Из checkout дистрибутива:
 
@@ -103,7 +103,7 @@ REQUEST_ID=$(python3.14 -IB -c 'from uuid import uuid4; print(uuid4().hex)')
 - `data-toolkit` передаёт исходный `python_dependencies` в штатный PM (список в каталоге). Эти диапазоны — не lock всех транзитивных библиотек; при конфликте с зависимостями данного Hermes устраните несовместимость, не подменяйте пакет. OCR и модели Docling не скачиваются упаковкой. Для `keep-going` и `heartbeat` переданы общие параметры, но не cron или адреса доставки. У `project-memory-bank` внутренний `enabled` не отменяет внешнего `disabled`.
 - В исходной настройке Recall были ограничения model/provider overrides. Их значения привязаны к оператору: не переносим ни разрешения на override, ни пустой список с более широким смыслом. Wiki runtime_root вычисляется внутри prefix. OMH home, частные адреса и ключи оставлены владельцу; никакой автоматической привязки к чужому сервису.
 
-## Смежные поверхности — не прибавлять к 94
+## Смежные поверхности — не прибавлять к 95
 
 - **6 Desktop:** `autorag`, `board-insights`, `kanban-gantt`, `memory-wiki`, `omh`, `quota`. Это `desktop/` тех же pinned-пакетов; исходные JS-файлы сверены отдельно. У автора установка наблюдалась, активация не установлена. Для собственного Desktop/webapp с тем же изолированным home: `pack desktop-install all --accept-activation` (или имя) вызывает штатный Desktop installer по commit; Desktop может загрузить код при следующем сканировании. Персональные `.hermes-package.json` не копируются.
 - **43 provider-plugin:** отдельно проверяются blob-ы закреплённого host; `available` не означает выбранный провайдер или действующую подписку. **3 службы:** gateway, Recall, неклассифицированная vendor-служба. Никакой launchd-регистрации, личных plist или работающих процессов не воспроизводится. Для последней сначала установите её назначение и владельца; не запускайте её от имени pack.

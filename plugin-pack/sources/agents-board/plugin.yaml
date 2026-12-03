@@ -1,0 +1,19 @@
+name: agents-board
+version: "0.4.0"  # rework: owner notifications opt-in (enabled default false), agents tools platform-gated (local/tui)
+description: "Agent coordination: a registry of running and finished subagents and top-level sessions (agents/board.json + AGENTS-BOARD.md) fed by subagent_start/subagent_stop and on_session_start/on_session_open/on_session_end/on_session_finalize (per-turn on_session_end is liveness only), queried with agents_board; P2P messaging with agents_msg over agents/inbox/ (at-least-once delivery: only a successful provider receipt for a request carrying the staged inbox commits it; framed as untrusted data, also writable by scripts/mb-inbox.sh which resolves ids through the board) and context tails with agents_peek; proactive owner notifications (Bot API, background sender thread, rate-limited, quiet hours) on failed/error subagent stops and on the sweep's running->stale flip."
+author: fockus
+provides_hooks: [subagent_start, subagent_stop, on_session_start, on_session_open, on_session_end, on_session_finalize, pre_llm_call, post_llm_call, pre_api_request, post_api_request]
+provides_tools: [agents_board, agents_msg, agents_peek]
+# Read through ctx.get_config("notify") (plugins_context.py:75, the subagents/orchestrator_mode
+# precedent). Invalid fields are reported without their values, and delivery is disabled on errors.
+# The bot token comes from TELEGRAM_BOT_TOKEN in the process env (the gateway loads ~/.hermes/.env).
+config_schema:
+  notify:
+    type: dict
+    default: {}
+    description: "Owner notifications. Delivery requires enabled: true, a valid chat_id and no validation errors. Keys: enabled (bool, default false); chat_id (nonzero Telegram integer or ASCII decimal string, up to 52 bits, default empty); events (list, default [failed, error, stale] — failed/error subagent stops and the sweep's running->stale flip; completed/interrupted are opt-in because completion spam would drown real failures); max_per_hour (int 1..1000, default 10; process-memory token bucket, refilled continuously); quiet_hours ({enabled: bool default false, start: 'HH:MM' default '23:00', end: 'HH:MM' default '08:00'} local time, start-inclusive, end-exclusive, wraps midnight; checked before the rate limit so a suppressed event costs no token). Delivery is one plain-text line <= 300 chars through scrub.clean, sent by one daemon thread with a 5s timeout; a notification failure is a debug log line and never a hook failure."
+  # Read through ctx.get_config('tools', None).
+  tools:
+    type: dict
+    default: {enabled_platforms: [local, tui], allow_cross_inbox: false}
+    description: "Tool access policy. Keys: enabled_platforms (list, default [local, tui]; local maps to Hermes cli; platforms outside the allowlist are denied); allow_cross_inbox (bool, default false; controls cross-inbox reads by agents_msg and agents_peek)."
