@@ -29,7 +29,9 @@ monkeypatches ``_post``, so tests never open a socket.
 refilled continuously; a dropped event costs one debug line and nothing else. Quiet hours (off by
 default; ``23:00``–``08:00`` local time when enabled) are checked *before* the bucket, so a
 suppressed event never spends a token. The window is start-inclusive, end-exclusive, and wraps
-midnight when ``start > end``; ``start == end`` is an empty window (never quiet).
+midnight when ``start > end``; ``start == end`` is an empty window (never quiet). An ``urgent``
+copy (an ``agents_msg {urgent: true}`` delivery) has its OWN bucket (``urgent_max_per_hour``,
+default 20) and deliberately ignores quiet hours: an urgent message exists to break through.
 
 **Text.** One plain-text line (no ``parse_mode``), at most 300 characters: agent kind, id, status,
 duration (for a stale flip: how long the agent has been quiet) and the scrubbed task, passed through
@@ -50,9 +52,13 @@ import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Deque, List, Mapping, Optional, Tuple
 
-from .scrub import clean
+try:  # the plugin package
+    from .scrub import clean
+except ImportError:  # standalone: mb-inbox.sh may import this module outside a package
+    from scrub import clean
 
 log = logging.getLogger(__name__)
 
@@ -62,9 +68,11 @@ THREAD_NAME = "agents-board-notify"
 TIMEOUT = 5.0            # seconds; the Bot API is fast or it is not coming
 MAX_TEXT = 300           # one-line notification budget (Telegram allows 4096; a phone preview does not)
 MAX_TASK = 200           # task characters kept before the whole line is clipped
+MAX_ID = 96              # sender/recipient id characters kept in an urgent line
 MAX_QUEUE = 32           # pending notifications; beyond this the oldest is dropped
 DEFAULT_CHAT_ID = ""
 DEFAULT_MAX_PER_HOUR = 10
+DEFAULT_URGENT_MAX_PER_HOUR = 20  # its own bucket: urgent copies break through, but not forever
 MAX_PER_HOUR_LIMIT = 1000
 DEFAULT_QUIET_START, DEFAULT_QUIET_END = "23:00", "08:00"
 # Every status a notification may name. The defaults are the two real problems plus the stale flip;
@@ -122,6 +130,17 @@ def compose(kind: Any, agent_id: Any, status: Any, task: Any = "", duration_ms: 
     return clean(line, MAX_TEXT)
 
 
+def urgent_text(sender: Any, recipient: Any, text: Any) -> str:
+    """The owner copy of an urgent agent message: ``🔔 urgent от <sender> к <to>: <text>``.
+
+    Scrubbed at this boundary even though the inbox already stored a scrubbed record: the text
+    leaves the process, and the line is clipped to the one-line notification budget.
+    """
+    line = ("🔔 urgent от %s к %s: %s" % (clean(sender, MAX_ID), clean(recipient, MAX_ID),
+                                          clean(text, MAX_TASK)))
+    return clean(line, MAX_TEXT)
+
+
 def in_quiet_hours(config: "NotifyConfig", moment: Optional[datetime] = None) -> bool:
     """Is ``moment`` (local time, default now) inside the configured quiet window?"""
     if not config.quiet_enabled:
@@ -144,6 +163,7 @@ class NotifyConfig:
     chat_id: str = DEFAULT_CHAT_ID
     events: Tuple[str, ...] = DEFAULT_EVENTS
     max_per_hour: int = DEFAULT_MAX_PER_HOUR
+    urgent_max_per_hour: int = DEFAULT_URGENT_MAX_PER_HOUR
     quiet_enabled: bool = False
     quiet_start: str = DEFAULT_QUIET_START
     quiet_end: str = DEFAULT_QUIET_END
@@ -179,6 +199,12 @@ class NotifyConfig:
         if type(self.max_per_hour) is not int or not 1 <= self.max_per_hour <= MAX_PER_HOUR_LIMIT:
             problems.append("notify.max_per_hour: expected an integer in 1..%d" % MAX_PER_HOUR_LIMIT)
             object.__setattr__(self, "max_per_hour", DEFAULT_MAX_PER_HOUR)
+
+        if (type(self.urgent_max_per_hour) is not int
+                or not 1 <= self.urgent_max_per_hour <= MAX_PER_HOUR_LIMIT):
+            problems.append("notify.urgent_max_per_hour: expected an integer in 1..%d"
+                            % MAX_PER_HOUR_LIMIT)
+            object.__setattr__(self, "urgent_max_per_hour", DEFAULT_URGENT_MAX_PER_HOUR)
 
         if type(self.quiet_enabled) is not bool:
             problems.append("notify.quiet_hours.enabled: expected a boolean (true or false)")
@@ -229,9 +255,71 @@ class NotifyConfig:
         return cls(enabled=raw.get("enabled", False), chat_id=raw.get("chat_id", DEFAULT_CHAT_ID),
                    events=raw.get("events", DEFAULT_EVENTS),
                    max_per_hour=raw.get("max_per_hour", DEFAULT_MAX_PER_HOUR),
+                   urgent_max_per_hour=raw.get("urgent_max_per_hour", DEFAULT_URGENT_MAX_PER_HOUR),
                    quiet_enabled=quiet.get("enabled", False),
                    quiet_start=quiet.get("start", DEFAULT_QUIET_START),
                    quiet_end=quiet.get("end", DEFAULT_QUIET_END), problems=problems)
+
+    @classmethod
+    def from_home(cls, home: Any) -> "NotifyConfig":
+        """Read the gateway's own ``plugins.entries.agents-board.settings.notify`` from config.yaml.
+
+        This is the CLI path (``mb-inbox.sh --urgent``) where no plugin context exists. The legacy
+        ``config:`` subtree is read when ``settings:`` has no notify block, exactly like
+        ``ctx.get_config``. A malformed file is reported by location, never by value.
+        """
+        try:
+            import yaml
+        except ImportError:
+            return cls(problems=("config.yaml: PyYAML is not available",))
+        path = Path(home) / "config.yaml"
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return cls()
+        except Exception:  # noqa: BLE001 - YAML errors can quote the offending input
+            return cls(problems=("config.yaml: expected readable YAML",))
+        location = "config.yaml"
+        for key in ("plugins", "entries", "agents-board"):
+            if not isinstance(data, dict):
+                return cls(problems=("%s: expected a mapping" % location,))
+            if key not in data:
+                return cls()
+            data = data[key]
+            location = key if location == "config.yaml" else "%s.%s" % (location, key)
+        if not isinstance(data, dict):
+            return cls(problems=("%s: expected a mapping" % location,))
+        for key in ("settings", "config"):
+            if key not in data:
+                continue
+            block = data[key]
+            if not isinstance(block, dict):
+                return cls(problems=("%s.%s: expected a mapping" % (location, key),))
+            if "notify" in block:
+                return cls.from_mapping(block["notify"])
+        return cls()
+
+
+def export_env_token(home: Any) -> str:
+    """Put ``TELEGRAM_BOT_TOKEN`` in this process's env from env or ``$HERMES_HOME/.env``.
+
+    The value is never printed, stored or returned to a caller outside this module. An external
+    CLI invocation has no gateway process, so the gateway's own .env file is the fallback.
+    """
+    token = str(os.environ.get(TOKEN_ENV) or "").strip()
+    if not token:
+        try:
+            lines = (Path(home) / ".env").read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            return ""
+        for line in lines:
+            name, _, value = line.partition("=")
+            if name.strip() == TOKEN_ENV:
+                token = value.strip().strip('"').strip("'")
+                break
+    if token:
+        os.environ[TOKEN_ENV] = token
+    return token
 
 
 class TokenBucket:
@@ -277,11 +365,14 @@ class Notifier:
                  local_now: Callable[[], datetime] = datetime.now):
         self.config = config
         self.bucket = TokenBucket(config.max_per_hour, clock)
+        # The urgent copy has its own bucket: failure noise can never starve it, and vice versa.
+        self.urgent_bucket = TokenBucket(config.urgent_max_per_hour, clock)
         self._local_now = local_now
         self._queue: Deque[str] = deque()
         self._lock = threading.Lock()
         self._worker: Optional[threading.Thread] = None
         self.dropped = 0  # events the bucket refused: debug-logged, never retried
+        self.urgent_dropped = 0
 
     # -- the hook side --------------------------------------------------
 
@@ -316,6 +407,33 @@ class Notifier:
                       config.max_per_hour, self.dropped)
             return False
         return self._enqueue(text)
+
+    def urgent(self, *, sender: Any, recipient: Any, text: Any) -> str:
+        """Queue the owner's copy of an urgent agents_msg; never raises.
+
+        Returns ``queued``, ``notify_disabled`` or ``rate_limited`` so the tool/CLI reply can be
+        honest about the copy. Quiet hours deliberately do not apply: an urgent message exists to
+        break through, and its own bucket (default 20/h) bounds the noise.
+        """
+        try:
+            return self._urgent(sender, recipient, text)
+        except Exception as exc:  # noqa: BLE001 - a notification never fails the send of record
+            log.debug("agents-board: urgent notification dropped (%s)", type(exc).__name__)
+            return "error"
+
+    def _urgent(self, sender: Any, recipient: Any, text: Any) -> str:
+        config = self.config
+        if not config.can_send:
+            return "notify_disabled"
+        line = urgent_text(sender, recipient, text)
+        if not line:
+            return "notify_disabled"
+        if not self.urgent_bucket.take():
+            self.urgent_dropped += 1
+            log.debug("agents-board: urgent rate limit reached (%d/h, %d dropped)",
+                      config.urgent_max_per_hour, self.urgent_dropped)
+            return "rate_limited"
+        return "queued" if self._enqueue(line) else "error"
 
     def _enqueue(self, text: str) -> bool:
         """Append and make sure one sender is running; the lock closes the empty-queue race."""

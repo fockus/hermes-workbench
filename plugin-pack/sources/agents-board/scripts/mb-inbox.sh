@@ -6,7 +6,12 @@
 # resolved through board.json exactly like agents_msg (an agent id resolves to its entry's session
 # id, an unknown id is used verbatim).
 #
-#   mb-inbox.sh send <agent_id> <text>          append one message (scrubbed, clipped to 500 chars)
+#   mb-inbox.sh send <agent_id> <text> [--urgent]
+#                                               append one message (scrubbed, clipped to 500 chars);
+#                                               --urgent also sends the owner a notify copy through
+#                                               the gateway's settings.notify (its own 20/h bucket,
+#                                               quiet hours do not apply; disabled notify -> honest
+#                                               "urgent copy skipped: notify_disabled", exit 0)
 #   mb-inbox.sh read <agent_id> [--clear-read]  print unread messages and a position token on stderr;
 #                                               --clear-read consumes the printed batch immediately
 #   mb-inbox.sh confirm <token>                acknowledge just the batch named by the token

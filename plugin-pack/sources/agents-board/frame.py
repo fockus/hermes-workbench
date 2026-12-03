@@ -45,8 +45,9 @@ def messages(records: Iterable[Dict[str, Any]], remaining: int = 0, skipped: int
         head += "; skipped %d torn segments" % skipped
     lines = [NOTICE, "", head + ":"]
     for record in items:
-        lines.append('- [%s] from "%s": "%s"' % (
-            one_line(record.get("at"), 40), one_line(record.get("from"), MAX_SENDER),
+        urgent = " [urgent]" if record.get("urgent") else ""
+        lines.append('- [%s] from "%s"%s: "%s"' % (
+            one_line(record.get("at"), 40), one_line(record.get("from"), MAX_SENDER), urgent,
             one_line(record.get("text"), MAX_QUOTE)))
     return "\n".join(lines)
 

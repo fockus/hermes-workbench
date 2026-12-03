@@ -1,6 +1,7 @@
 """Regression contracts for board authority, model receipt, and cross-process writes."""
 
 import ast
+import copy
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -33,6 +35,25 @@ def core_function(path, name, **bindings):
     namespace = {"Any": Any, "Optional": Optional, **bindings}
     exec(compile(ast.Module(body=[target], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[name]
+
+
+def core_functions(path, names, **bindings):
+    """Exec several real top-level definitions from one core file into a shared namespace."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    targets = [item for item in tree.body if getattr(item, "name", None) in names]
+    namespace = {"Any": Any, "Optional": Optional, **bindings}
+    exec(compile(ast.Module(body=targets, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+@dataclass
+class _MiddlewareResult:
+    """The core's RequestMiddlewareResult shape (hermes_cli/middleware.py:29)."""
+
+    payload: Any
+    original_payload: Any
+    changed: bool = False
+    trace: list = field(default_factory=list)
 
 
 class ReviewContract(unittest.TestCase):
@@ -108,6 +129,8 @@ class ReviewContract(unittest.TestCase):
         self.hooks.post_api_request(turn_id="other", api_request_id="sent")
         self.assertTrue(self.hooks.inbox.has_new("mine"))
         self.hooks.post_api_request(turn_id="stable", api_request_id="sent", session_id="rotated")
+        self.assertTrue(self.hooks.inbox.has_new("mine"))  # answered, but the turn has not finalized
+        self.hooks.post_llm_call(turn_id="stable")
         self.assertFalse(self.hooks.inbox.has_new("mine"))
         self.assertFalse(self.hooks.inbox.pos_path("rotated").exists())
 
@@ -154,6 +177,92 @@ class ReviewContract(unittest.TestCase):
         self.assertTrue(self.hooks.inbox.has_new(agent.session_id))
         resent = self.hooks.pre_llm_call(session_id=agent.session_id, turn_id="retry")["context"]
         self.assertIn("still unread", resent)
+
+    @unittest.skipUnless(os.environ.get("AGENTS_BOARD_HERMES_CORE"), "Hermes checkout not supplied")
+    def test_core_llm_request_middleware_delivers_an_extension_on_a_later_model_call(self):
+        """The real hermes_cli.middleware chain applies the plugin's {"request": ...} replacement.
+
+        agent/turn_api_request.py:165-171 fires this middleware once per provider request with
+        task_id/turn_id/api_request_id/session_id; the replacement request then feeds
+        pre_api_request, so the existing per-chunk receipt still confirms it.
+        """
+        root = Path(os.environ["AGENTS_BOARD_HERMES_CORE"])
+        self.hooks.inbox.append("mine", "peer", "first")
+        first = self.hooks.pre_llm_call(session_id="mine", turn_id="turn-1")["context"]
+        self.hooks.pre_api_request(turn_id="turn-1", api_request_id="api-1",
+                                   request_messages=[{"role": "user", "content": first}])
+        self.hooks.post_api_request(turn_id="turn-1", api_request_id="api-1")
+        self.hooks.inbox.append("mine", "peer", "second")
+
+        calls = []
+
+        def invoke_middleware(kind, _payload_key=None, **kwargs):
+            calls.append((kind, _payload_key, kwargs.get("turn_id"), kwargs.get("session_id")))
+            result = self.hooks.llm_request(
+                request=kwargs["request"], turn_id=kwargs.get("turn_id"),
+                session_id=kwargs.get("session_id"))
+            return [result] if result else []
+
+        manager = ModuleType("hermes_cli.plugins")
+        manager.invoke_middleware = invoke_middleware
+        manager.has_middleware = lambda kind: kind == "llm_request"
+        package = ModuleType("hermes_cli")
+        package.__path__ = []
+        values = core_functions(
+            root / "hermes_cli/middleware.py",
+            ("_safe_copy", "middleware_payload", "_apply_request_chain", "apply_llm_request_middleware"),
+            RequestMiddlewareResult=_MiddlewareResult, deepcopy=copy.deepcopy,
+            logger=logging.getLogger(__name__),
+            OBSERVER_SCHEMA_VERSION="hermes.observer.v1",
+            MIDDLEWARE_SCHEMA_VERSION="hermes.middleware.v1",
+            LLM_REQUEST_MIDDLEWARE="llm_request")
+        with mock.patch.dict(sys.modules, {"hermes_cli": package, "hermes_cli.plugins": manager}):
+            applied = values["apply_llm_request_middleware"](
+                {"model": "m", "messages": [{"role": "user", "content": first}]},
+                task_id="task", turn_id="turn-1", api_request_id="api-2", session_id="mine",
+                platform="cli", model="m", provider="p", base_url="", api_mode="chat_completions",
+                api_call_count=2)
+        self.assertTrue(applied.changed)
+        self.assertEqual(applied.trace[0]["source"], "agents-board")
+        self.assertEqual(applied.trace[0]["reason"], "mid-turn inbox delivery")
+        self.assertEqual(calls, [("llm_request", "request", "turn-1", "mine")])
+        block = applied.payload["messages"][-1]["content"]
+        self.assertIn('"second"', block)
+        self.assertNotIn('"first"', block)
+        # The effective request is what pre_api_request receives; the receipt commits at turn end.
+        self.hooks.pre_api_request(turn_id="turn-1", api_request_id="api-2",
+                                   request_messages=applied.payload["messages"])
+        self.hooks.post_api_request(turn_id="turn-1", api_request_id="api-2")
+        self.hooks.post_llm_call(turn_id="turn-1")
+        self.assertFalse(self.hooks.inbox.has_new("mine"))
+
+    @unittest.skipUnless(os.environ.get("AGENTS_BOARD_HERMES_CORE"), "Hermes checkout not supplied")
+    def test_core_codex_preflight_leaves_the_typed_midturn_item_unchanged(self):
+        """The appended typed item is already the core's own wire shape.
+
+        The ChatGPT Codex backend rejects a role message with string content (#51512) and the core
+        preflights every input item to typed parts before the middleware runs
+        (codex_responses_adapter.py:712-716,959-989). The middleware appends AFTER that preflight, so
+        its item must come back from the core's own preflight byte-for-byte unchanged.
+        """
+        root = Path(os.environ["AGENTS_BOARD_HERMES_CORE"])
+        self.hooks.inbox.append("mine", "peer", "first")
+        first = self.hooks.pre_llm_call(session_id="mine", turn_id="turn-1")["context"]
+        self.hooks.pre_api_request(turn_id="turn-1", api_request_id="api-1",
+                                   request_messages=[{"role": "user", "content": first}])
+        self.hooks.post_api_request(turn_id="turn-1", api_request_id="api-1")
+        self.hooks.inbox.append("mine", "peer", "second")
+        typed = {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "hi"}]}
+        result = self.hooks.llm_request(request={"model": "codex", "input": [typed]},
+                                        session_id="mine", turn_id="turn-1")
+        item = result["request"]["input"][-1]
+        sys.path.insert(0, str(root))
+        try:
+            from agent.codex_responses_adapter import _preflight_codex_input_items
+        finally:
+            sys.path.remove(str(root))
+        self.assertEqual(_preflight_codex_input_items([item]), [item])
 
     def test_rotated_stop_uses_native_child_identity_in_state(self):
         self.hooks.subagent_start(**support.start_payload())

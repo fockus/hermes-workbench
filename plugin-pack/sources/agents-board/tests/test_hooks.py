@@ -80,6 +80,8 @@ class HooksTest(unittest.TestCase):
                          ["subagent_start", "subagent_stop", "on_session_start", "on_session_open",
                           "on_session_end", "on_session_finalize", "pre_llm_call", "post_llm_call",
                                                                    "pre_api_request", "post_api_request"])
+        self.assertEqual([(kind, callback.__name__) for kind, callback in ctx.middleware],
+                         [("llm_request", "llm_request")])
         self.assertEqual([tool["name"] for tool in ctx.tools],
                          ["agents_board", "agents_msg", "agents_peek"])
         self.assertEqual({tool["toolset"] for tool in ctx.tools}, {"agents-board"})

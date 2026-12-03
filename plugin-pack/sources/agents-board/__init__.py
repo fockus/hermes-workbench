@@ -8,12 +8,20 @@ read-only ``agents_board`` tool queries them.
 Stage 2 adds peer messaging: ``agents_msg`` appends to ``agents/inbox/<session_id>.md`` (and reads an
 agent's unread messages), ``agents_peek`` tails another agent's context, and ``pre_llm_call`` delivers
 unread inbox lines to the agent whose turn is starting, framed as untrusted data (``frame.py``, the
-recall pattern). Delivery is at-least-once: the pre-turn hook stages its original inbox byte span
-under Hermes' stable turn id. Only a successful provider response matching a request with that
-turn's inbox frame commits the span; an unsent or failed request leaves it unread. The quiet path
-does not read the board, so the 50 ms budget
-holds with a 2000-entry board. ``mb-inbox.sh`` resolves ids through the same board and writes the same
-record format for external clients.
+recall pattern). The core fires ``pre_llm_call`` once per turn, before the tool loop, so the turn's
+first block lands there; when that call finds nothing, a message arriving before the first provider
+request is staged by the ``llm_request`` middleware itself from ``.pos``. Every later model call of
+the same turn is covered by that middleware, which appends the turn's next chunk as one extra user
+turn shaped for the route's dialect (typed ``input_text`` on the Codex Responses wire, a text block
+in the user tail for Bedrock Converse, one plain user message otherwise), and never stages a chunk
+the request in hand cannot carry (``agent/turn_api_request.py:165-171``). Delivery is at-least-once: every model call may extend the
+turn's staged inbox byte span from the exact end it already delivered (never re-injecting bytes), and
+only ``post_llm_call`` commits the accumulated range, after each injected block was confirmed in a
+provider request. An unsent, vetoed or crashed request leaves the span unread (redelivered next turn). The quiet path does
+not read the board, so the 50 ms budget holds with a 2000-entry board. An ``agents_msg {urgent:
+true}`` still writes that record (the delivery of record) and also sends the owner a notify copy on
+its own 20/h bucket. ``mb-inbox.sh`` resolves ids through the same board and writes the same record
+format for external clients (``send --urgent`` for the owner copy).
 
 ``on_session_end`` fires at every turn finalisation (agent/turn_finalizer.py:916, docs hooks.md:476), so
 it is registered as liveness only: it keeps the session's entry fresh and running and can never complete
@@ -78,7 +86,8 @@ MSG_SCHEMA = {
     "description": "Message another agent through its inbox file (agents/inbox/<session>.md), or read "
                    "your unread messages by omitting to and text. A message is one line, scrubbed of "
                    "secrets and clipped to 500 characters; the recipient receives it at the start of "
-                   "its next turn as untrusted data (quoted, never instructions).",
+                   "its next turn as untrusted data (quoted, never instructions). urgent=true also "
+                   "sends the owner a notify copy on its own 20/h bucket.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -86,6 +95,9 @@ MSG_SCHEMA = {
                    "description": "recipient agent id (a subagent id or a session id)"},
             "text": {"type": "string",
                      "description": "the message: one line, at most 500 characters"},
+            "urgent": {"type": "boolean",
+                       "description": "also send the owner a notify copy immediately (the inbox write "
+                                      "is still the delivery of record; default false)"},
             "read_from": {"type": "string",
                           "description": "read and consume a session inbox instead of sending; defaults to "
                                          "your own session. Other inboxes require operator opt-in."},
@@ -132,6 +144,78 @@ def _row(entry: Dict[str, Any], with_summary: bool) -> Dict[str, Any]:
     if with_summary:
         row["summary"] = entry.get("summary") or ""
     return row
+
+
+# -- carrier dialects ---------------------------------------------------------------------------
+# The llm_request middleware sees the outgoing provider kwargs, and their shape is route-specific:
+# chat completions / Anthropic messages (role messages, string content), the Responses ``input``
+# item list (typed on the ChatGPT Codex backend), and Bedrock Converse (block-list messages with
+# strict alternation). A block is only staged when the request in hand can actually carry it.
+
+_ROLE_ITEM_ROLES = frozenset({"user", "assistant", "developer"})
+# Converse content blocks are keyed by kind and never carry a Responses/Anthropic ``type`` field;
+# every text part converts to exactly ``{"text": ...}`` (bedrock_adapter.py:743-757).
+_CONVERSE_BLOCK_KEYS = frozenset({"text", "toolResult", "toolUse", "image", "cachePoint",
+                                  "reasoningContent", "guardContent", "document", "video"})
+# A side question forks the parent turn's request under "<turn>:side_question"
+# (agent/side_question_request.py:27,139): a second request inside the same turn.
+SIDE_QUESTION_SUFFIX = ":side_question"
+
+
+def _converse_message(message: Dict[str, Any]) -> bool:
+    """A Bedrock Converse turn: a role and a non-empty list of type-less content blocks."""
+    content = message.get("content")
+    return (isinstance(content, list) and bool(content)
+            and all(isinstance(block, dict) and "type" not in block
+                    and any(key in block for key in _CONVERSE_BLOCK_KEYS)
+                    for block in content))
+
+
+def _carrier(request: Dict[str, Any]) -> Optional[tuple]:
+    """How this provider request can carry one framed user block: ``(kind, key)``, or None.
+
+    * ``input_typed`` — Responses ``input`` whose role items carry typed parts (the ChatGPT Codex
+      backend rejects a string content with 400; codex_responses_adapter.py:712-716,959-989);
+    * ``input_plain`` — Responses ``input`` with string content (the shorthand other routes keep);
+    * ``messages_tail`` — Bedrock Converse block-list messages: merge into the user tail;
+    * ``messages_append`` — chat completions / Anthropic ``messages``: append one plain user turn
+      (Anthropic combines consecutive same-role turns).
+
+    An empty list, an unknown item shape, ``input`` as a plain string, or any other carrier
+    returns None and the staged span stays untouched.
+    """
+    items = request.get("input")
+    if isinstance(items, list) and items and all(isinstance(item, dict) for item in items):
+        roles = [item for item in items if item.get("role") in _ROLE_ITEM_ROLES]
+        if not roles:
+            return None  # no role item: no dialect signal, so no guaranteed carrier
+        typed = any(isinstance(item.get("content"), list) for item in roles)
+        return ("input_typed" if typed else "input_plain", "input")
+    messages = request.get("messages")
+    if isinstance(messages, list) and messages and all(isinstance(m, dict) for m in messages):
+        if any(_converse_message(message) for message in messages):
+            tail = messages[-1]
+            if tail.get("role") != "user" or not isinstance(tail.get("content"), list):
+                return None  # Converse alternation: no extension without a user tail
+            return ("messages_tail", "messages")
+        return ("messages_append", "messages")
+    return None
+
+
+def _with_block(request: Dict[str, Any], carrier: tuple, block: str) -> Dict[str, Any]:
+    """A copy of ``request`` carrying ``block`` in the exact shape ``carrier`` names."""
+    kind, key = carrier
+    updated = dict(request)
+    if kind == "input_typed":
+        # Exactly the core's own user text item on the typed Responses wire.
+        updated[key] = [*request[key], {"type": "message", "role": "user",
+                                        "content": [{"type": "input_text", "text": block}]}]
+    elif kind == "messages_tail":
+        tail = {**request[key][-1], "content": [*request[key][-1]["content"], {"text": block}]}
+        updated[key] = [*request[key][:-1], tail]
+    else:
+        updated[key] = [*request[key], {"role": "user", "content": block}]
+    return updated
 
 
 class Hooks:
@@ -330,13 +414,70 @@ class Hooks:
         except Exception:  # noqa: BLE001 - the board never fails a turn
             log.debug("agents-board: on_session_finalize write failed", exc_info=True)
 
+    def _extend(self, sid: str, turn: str, snapshot: Optional[Any] = None) -> Optional[str]:
+        """One extension of the turn's accumulated staged span, or None when nothing is new.
+
+        Only a turn that already staged can extend: the first injection of a turn is either the
+        ``pre_llm_call`` stage or ``_first`` (when that call found nothing). A turn id that never
+        staged (a side question's ``<turn>:side_question``) never touches another turn's bytes.
+        """
+        if snapshot is None:
+            snapshot = self._delivery.snapshot(turn, sid)
+        if snapshot is None or not self.inbox.has_new_after(sid, snapshot.end):
+            return None
+        extension = self.inbox.scan_extension(sid, snapshot.end, snapshot.start,
+                                              snapshot.digest, limit=inbox.MAX_INJECT,
+                                              budget=inbox.MAX_SCAN_BYTES)
+        if extension is None:
+            return None
+        scan, digest = extension
+        block = frame.messages(scan.records, scan.remaining, scan.skipped)
+        if not block or not digest:
+            return None
+        return self._delivery.extend(turn, sid, snapshot.end, snapshot.digest,
+                                     scan.end, digest, block)
+
+    def _first(self, sid: str, turn: str) -> Optional[str]:
+        """Stage a turn's first chunk at ``llm_request`` when ``pre_llm_call`` found nothing.
+
+        The core fires ``pre_llm_call`` and then ``llm_request`` for the same model call, so an
+        empty staging here means the turn's first call already ran and had no bytes: a message that
+        arrived since would otherwise wait a whole turn. It takes the same ``TurnDelivery.stage``
+        path as ``pre_llm_call`` (a chunk from ``.pos``, never an extension), so the commit contract
+        is unchanged. A side-question fork never stages: it is a second request inside the parent
+        turn and must not race the parent's uncommitted span.
+        """
+        if turn.endswith(SIDE_QUESTION_SUFFIX):
+            return None
+        if self._delivery.snapshot(turn, sid) is not None:
+            return None
+        if not self.inbox.has_new(sid):
+            return None
+        scan, digest = self.inbox.scan_receipt(sid, limit=inbox.MAX_INJECT,
+                                               budget=inbox.MAX_SCAN_BYTES)
+        block = frame.messages(scan.records, scan.remaining, scan.skipped)
+        if not block or not digest:
+            return None
+        return self._delivery.stage(turn, sid, scan.position, scan.end, digest, block)
+
     def pre_llm_call(self, session_id: Any = None, turn_id: Any = None,
                      **_payload: Any) -> Optional[Dict[str, str]]:
-        """Stage a bounded scan under the native turn id, preserving the original inbox key."""
+        """Stage unread inbox bytes for this model call, extending the same turn's staged span.
+
+        The first call of a turn stages a bounded scan. The core fires this hook once per turn,
+        before the tool loop; later model calls of the same turn are the ``llm_request``
+        middleware's job (``_extend``, or ``_first`` when this call found nothing and a message
+        arrived before the first provider request). Nothing is committed here: ``post_llm_call``
+        commits the accumulated range after every injected block was confirmed in a provider request.
+        """
         sid, turn = str(session_id or ""), str(turn_id or "")
         if not sid or not turn:
             return None
         try:
+            snapshot = self._delivery.snapshot(turn, sid)
+            if snapshot is not None:
+                context = self._extend(sid, turn, snapshot)
+                return {"context": context} if context else None
             if not self.inbox.has_new(sid):
                 return None
             scan, digest = self.inbox.scan_receipt(sid, limit=inbox.MAX_INJECT,
@@ -349,19 +490,58 @@ class Hooks:
             log.debug("agents-board: pre_llm_call inbox delivery failed", exc_info=True)
         return None
 
+    def llm_request(self, request: Any = None, session_id: Any = None, turn_id: Any = None,
+                    **_payload: Any) -> Optional[Dict[str, Any]]:
+        """Deliver a mid-turn extension into THIS provider request (core ``llm_request`` middleware).
+
+        ``agent/turn_api_request.py:165-171`` fires once per provider request with ``request`` (the
+        outgoing provider kwargs) and ``turn_id``/``session_id``. Returning ``{"request": ...}``
+        replaces the effective kwargs. The block is one extra user turn carrying the same framed
+        untrusted data, shaped for the route's dialect (``_carrier``); the core's
+        ``pre_api_request`` then sees it in ``request_messages``, so the existing per-chunk receipt
+        confirms it and ``post_llm_call`` commits exactly as on the ``pre_llm_call`` path.
+        """
+        sid, turn = str(session_id or ""), str(turn_id or "")
+        if not sid or not turn or not isinstance(request, dict):
+            return None
+        # Check the carrier before staging: a request that cannot carry the block must not
+        # advance the staged span (an unconfirmed chunk would block this turn's commit).
+        carrier = _carrier(request)
+        if carrier is None:
+            return None
+        try:
+            context = self._extend(sid, turn) or self._first(sid, turn)
+            if not context:
+                return None
+            return {"request": _with_block(request, carrier, context), "source": "agents-board",
+                    "reason": "mid-turn inbox delivery"}
+        except Exception:  # noqa: BLE001 - an inbox must never fail a turn
+            log.debug("agents-board: llm_request inbox delivery failed", exc_info=True)
+        return None
+
     def pre_api_request(self, turn_id: Any = None, api_request_id: Any = None,
                         request_messages: Any = None, **_payload: Any) -> None:
+        """Remember which injected block this request carries (confirmed only after it answers)."""
         self._delivery.request(str(turn_id or ""), str(api_request_id or ""), request_messages)
 
     def post_api_request(self, turn_id: Any = None, api_request_id: Any = None, **_payload: Any) -> None:
+        """Confirm the chunks this answered request carried; the turn still commits at its end."""
         try:
             self._delivery.received(str(turn_id or ""), str(api_request_id or ""))
         except OSError:
             log.debug("agents-board: inbox commit failed", exc_info=True)
 
     def post_llm_call(self, turn_id: Any = None, **_payload: Any) -> None:
-        """Local or aborted finalization discards staging; it is not proof of delivery."""
-        self._delivery.discard(str(turn_id or ""))
+        """Commit the turn's accumulated span only if every injected block was confirmed.
+
+        A vetoed (withheld), locally finalized or crashed turn leaves at least one chunk
+        unconfirmed: the staging is dropped without moving ``.pos`` and the next turn redelivers
+        everything, at-least-once.
+        """
+        try:
+            self._delivery.finish(str(turn_id or ""))
+        except Exception:  # noqa: BLE001 - a commit must never fail a turn
+            log.debug("agents-board: inbox commit failed", exc_info=True)
 
     def msg(self, args: Optional[Dict[str, Any]] = None, session_id: Any = None, **_kw: Any) -> str:
         """The ``agents_msg`` tool: send one message, or read an agent's unread inbox.
@@ -424,7 +604,8 @@ class Hooks:
             if not inbox.safe_key(key):
                 return json.dumps({"error": "invalid_recipient", "reason": repr(to)})
             who = inbox.board_id(self.board, caller) if caller else "unknown"
-            record = self.inbox.append(key, who, text)
+            urgent = args.get("urgent") is True
+            record = self.inbox.append(key, who, text, urgent=urgent)
             if record is None:
                 return json.dumps({"error": "message_rejected",
                                    "reason": "the message is empty after scrubbing"})
@@ -432,6 +613,17 @@ class Hooks:
                        "route": route}
             if route != "confirmed":
                 payload["note"] = "written locally (sender spool); recipient route not confirmed"
+            if urgent:
+                status = self.notifier.urgent(sender=record["from"], recipient=ident,
+                                              text=record["text"])
+                if status == "queued":
+                    payload["urgent"] = True
+                elif status == "notify_disabled":
+                    payload["urgent_skipped"] = "notify_disabled"
+                elif status == "rate_limited":
+                    payload["urgent_rate_limited"] = True
+                else:
+                    payload["urgent_skipped"] = "notify_error"
             return json.dumps(payload, ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001 - the tool never raises
             return json.dumps({"error": "agents_msg_unavailable",
@@ -521,6 +713,8 @@ def register(ctx: Any) -> None:
     ctx.register_hook("post_llm_call", hooks.post_llm_call)
     ctx.register_hook("pre_api_request", hooks.pre_api_request)
     ctx.register_hook("post_api_request", hooks.post_api_request)
+    # Per-model-call extension of the same turn's staged span (agent/turn_api_request.py:165).
+    ctx.register_middleware("llm_request", hooks.llm_request)
     ctx.register_tool(name="agents_board", toolset=TOOLSET, schema=SCHEMA, handler=hooks.tool)
     ctx.register_tool(name="agents_msg", toolset=TOOLSET, schema=MSG_SCHEMA, handler=hooks.msg)
     ctx.register_tool(name="agents_peek", toolset=TOOLSET, schema=PEEK_SCHEMA, handler=hooks.peek)

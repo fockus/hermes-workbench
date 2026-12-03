@@ -70,6 +70,7 @@ class FakeCtx:
 
     def __init__(self, settings=None):
         self.hooks = []
+        self.middleware = []
         self.tools = []
         self.settings = dict(settings or {})
 
@@ -81,6 +82,9 @@ class FakeCtx:
 
     def register_hook(self, name, callback):
         self.hooks.append((name, callback))
+
+    def register_middleware(self, kind, callback):
+        self.middleware.append((kind, callback))
 
     def register_tool(self, **kwargs):
         self.tools.append(kwargs)

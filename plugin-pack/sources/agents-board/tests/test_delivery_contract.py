@@ -37,7 +37,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mb-inbox.sh"
 
 
 class DeliverySignalTest(unittest.TestCase):
-    def test_only_a_request_receipt_commits_a_staged_span(self):
+    def test_a_confirmed_request_commits_only_when_the_turn_finalizes(self):
         with tempfile.TemporaryDirectory() as root:
             hooks = plugin.Hooks(support.FakeCtx(), registry.Board(Path(root) / "agents"))
             hooks.inbox.append("receiver", "sender", "one")
@@ -46,6 +46,9 @@ class DeliverySignalTest(unittest.TestCase):
                                   request_messages=[{"role": "user", "content": block}])
             self.assertTrue(hooks.inbox.has_new("receiver"))
             hooks.post_api_request(turn_id="t1", api_request_id="api")
+            # The request was answered, but the turn is not over: nothing is committed yet.
+            self.assertTrue(hooks.inbox.has_new("receiver"))
+            hooks.post_llm_call(turn_id="t1")
             self.assertFalse(hooks.inbox.has_new("receiver"))
 
     def test_finalizing_discards_the_stage_without_committing(self):
@@ -226,6 +229,7 @@ class AtLeastOnceTest(unittest.TestCase):
             {"role": "assistant", "content": "blocked"},
             {"role": "user", "content": "a new prompt\n" + self.block}])
         self.hooks.post_api_request(turn_id="t1", api_request_id="real-request")
+        self.hooks.post_llm_call(turn_id="t1")
         self.assertEqual(int(self.inbox.pos_path("sess-b").read_text("utf-8")),
                          len(self.text().encode("utf-8")))
 
@@ -430,6 +434,26 @@ class CliEdgeTest(ScriptCase):
         sent = self.run_script("send", "sess-b", "-hello")
         self.assertEqual(sent.returncode, 0, sent.stderr)
         self.assertIn(" external -> -hello", self.inbox_file("sess-b").read_text("utf-8"))
+
+    def test_a_leading_dash_text_with_urgent_parses_in_either_order(self):
+        # The flag after the text used to be swallowed by the ``--`` that protects "-hello": the
+        # parser then saw a third positional and exited 2. Known send flags are lifted first.
+        for key, args in (("sess-b", ["send", "sess-b", "-hello", "--urgent"]),
+                          ("sess-c", ["send", "sess-c", "--urgent", "-hello"])):
+            with self.subTest(args=args):
+                sent = self.run_script(*args)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertIn(" !U -> -hello", self.inbox_file(key).read_text("utf-8"))
+
+    def test_urgent_alone_without_text_stays_a_usage_error(self):
+        sent = self.run_script("send", "sess-b", "--urgent")
+        self.assertEqual(sent.returncode, 2)
+        self.assertFalse(self.inbox_file("sess-b").exists())
+
+    def test_the_literal_separator_still_sends_a_dash_text_with_urgent(self):
+        sent = self.run_script("send", "sess-b", "--urgent", "--", "-hello")
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertIn(" !U -> -hello", self.inbox_file("sess-b").read_text("utf-8"))
 
     def test_the_read_cap_names_how_many_more_wait(self):
         box = inbox_mod.Inbox(self.agents)

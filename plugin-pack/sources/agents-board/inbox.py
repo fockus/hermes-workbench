@@ -1,18 +1,23 @@
 """The peer-to-peer inbox: ``agents/inbox/<key>.md``, one append-only record per message.
 
-New records are ``\\x1eMB1 <sha256> <nonce> <iso-ts> <from> -> <text>\\x1f\\n``. The initial RS
-abandons any previous tail; the US trailer keeps a legacy leading newline from completing a new
-frame. The digest covers the nonce and message envelope. Legacy LF-terminated lines are
-accepted as written; old writers did not leave enough information to verify already-terminated
-lines. An unterminated legacy tail is never completed by a new frame. Reload readers before
-switching writers: old readers cannot interpret the new framing.
+New records are ``\\x1eMB1 <sha256> <nonce> <iso-ts> <from> -> <text>\\x1f\\n``; an urgent record
+carries the optional flag token `` !U`` immediately after the sender (``<from> !U -> <text>``).
+The flag is only written by a writer that knows it, so records written before it existed parse
+unchanged; readers accept both shapes. The initial RS abandons any previous tail; the US trailer
+keeps a legacy leading newline from completing a new frame. The digest covers the nonce and
+message envelope. Legacy LF-terminated lines are accepted as written; old writers did not leave
+enough information to verify already-terminated lines. An unterminated legacy tail is never
+completed by a new frame. Reload readers before switching writers: old readers cannot interpret
+the new framing.
 
 The inbox key is the recipient's session id. ``resolve`` maps known board ids to that key and uses
 unknown ids verbatim. Readers keep a delivery byte offset in ``<key>.pos`` and, separately, the
 resume offset of a bounded scan over already-rejected bytes in ``<key>.qpos`` (never a delivery
-acknowledgement). A hook scan stages a byte range plus its digest; ``post_api_request`` commits the
+acknowledgement). A hook scan stages a byte range plus its digest; ``post_llm_call`` commits the
 range only while those bytes still match, so a replaced or truncated file can never skip a message.
-The standalone CLI can emit a receipt for later confirmation instead of consuming on read.
+A turn that injects more than once extends the staged range from the exact end it already saw
+(``scan_extension``), verifying the delivered prefix digest under the lock first. The standalone
+CLI can emit a receipt for later confirmation instead of consuming on read.
 """
 
 from __future__ import annotations
@@ -53,11 +58,12 @@ _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
 _UNSAFE = re.compile(r"[^A-Za-z0-9._@:-]")  # also maps whitespace, so a sender id stays one token
 _MAGIC = b"\x1eMB1 "
 _TRAILER = b"\x1f"
+_URGENT_FLAG = " !U"        # optional record flag, immediately after the sender, before " -> "
 _BOUNDARY = re.compile(rb"[\n\x1e]")
 _NONCE_BYTES = 16
 _NONCE_HEX = re.compile(rb"[0-9a-f]{%d}" % (2 * _NONCE_BYTES))
 _MAX_ENVELOPE = (len(_MAGIC) + 65 + 2 * _NONCE_BYTES + 1 + 25 + 1 + MAX_SENDER
-                 + 4 + 4 * MAX_MESSAGE + len(_TRAILER))
+                 + len(_URGENT_FLAG) + 4 + 4 * MAX_MESSAGE + len(_TRAILER))
 _RECEIPT_KEY = ".inbox-receipt-key"
 _RECEIPT = re.compile(
     r"v1~([A-Za-z0-9._@:-]{1,%d})~([0-9]{1,20})~([0-9]{1,20})~"
@@ -127,6 +133,9 @@ def _parse(segment: bytes) -> Optional[Dict[str, str]]:
     try:
         stamp, _, rest = segment.decode("utf-8").partition(" ")
         sender, sep, text = rest.partition(" -> ")
+        urgent = bool(sep) and sender.endswith(_URGENT_FLAG)
+        if urgent:
+            sender = sender[:-len(_URGENT_FLAG)]
         if not (_STAMP.fullmatch(stamp) and 0 < len(sender) <= MAX_SENDER
                 and not _UNSAFE.search(sender) and sep and 0 < len(text) <= MAX_MESSAGE
                 and text.strip() and "\r" not in text):
@@ -134,7 +143,7 @@ def _parse(segment: bytes) -> Optional[Dict[str, str]]:
         datetime.fromisoformat(stamp)
     except ValueError:
         return None
-    return {"at": stamp, "from": sender, "text": text}
+    return {"at": stamp, "from": sender, "text": text, "urgent": urgent}
 
 
 _WINDOW = object()  # a read window ended with more file ahead; the scan may continue
@@ -304,16 +313,25 @@ class Inbox:
 
     # -- writing -------------------------------------------------------
 
-    def append(self, agent_id: Any, sender: Any, text: Any) -> Optional[Dict[str, str]]:
-        """Append one scrubbed record; return None for an empty id or message."""
+    def append(self, agent_id: Any, sender: Any, text: Any,
+               urgent: bool = False) -> Optional[Dict[str, Any]]:
+        """Append one scrubbed record; return None for an empty id or message.
+
+        ``urgent`` adds the optional `` !U`` flag after the sender. It is an in-record marker
+        only: the ordinary write is still the delivery of record, and old readers ignore the
+        flag's inbox semantics (they parse the record as a normal one).
+        """
         key = safe_key(agent_id)
         message = clean(text, MAX_MESSAGE)
         if not key or not message:
             return None
-        record = {"at": _now_iso(), "from": _sender(sender), "text": message}
+        record = {"at": _now_iso(), "from": _sender(sender), "text": message,
+                  "urgent": bool(urgent)}
         # A same-second resend after in-place truncation must not reuse an old CLI receipt.
         nonce = secrets.token_hex(_NONCE_BYTES)
-        content = ("%s %s %s -> %s" % (nonce, record["at"], record["from"], record["text"])).encode("utf-8")
+        flag = _URGENT_FLAG if record["urgent"] else ""
+        content = ("%s %s %s%s -> %s" % (nonce, record["at"], record["from"], flag,
+                                         record["text"])).encode("utf-8")
         digest = hashlib.sha256(content).hexdigest().encode("ascii")
         payload = memoryview(_MAGIC + digest + b" " + content + _TRAILER + b"\n")
         with self._lock():
@@ -331,7 +349,7 @@ class Inbox:
     # -- reading -------------------------------------------------------
 
     def has_new(self, agent_id: Any) -> bool:
-        """Cheap check: is there at least one unread byte? One ``stat`` and the two offsets."""
+        """Cheap check: is there at least one unread byte? One ``stat`` plus the two offset reads."""
         key = safe_key(agent_id)
         if not key:
             return False
@@ -340,6 +358,22 @@ class Inbox:
         except OSError:
             return False
         return size > 0 and max(self._position(key, size), self._quarantine(key, size)) < size
+
+    def has_new_after(self, agent_id: Any, position: int) -> bool:
+        """Mid-turn cheapest check: is there a byte past the staged end and both cursors?
+
+        A ``stat`` of the inbox plus bounded reads of the two small offset files (``.pos`` and
+        ``.qpos``); the inbox itself is never opened unless the answer is true, so a model call
+        with nothing new stays stat + offset-read gated.
+        """
+        key = safe_key(agent_id)
+        if not key:
+            return False
+        try:
+            size = self.path(key).stat().st_size
+        except OSError:
+            return False
+        return max(int(position), self._position(key, size), self._quarantine(key, size)) < size
 
     def scan(self, agent_id: Any, limit: int = MAX_INJECT,
              budget: Optional[int] = None) -> Scan:
@@ -356,6 +390,53 @@ class Inbox:
         """Scan and fingerprint the exact scanned span in one lock (for turn receipts)."""
         result, _, digest = self._scan_span(agent_id, limit, budget=budget, issue_digest=True)
         return result, digest
+
+    def scan_extension(self, agent_id: Any, position: int, receipt_start: int, prior_digest: str,
+                       limit: int = MAX_INJECT,
+                       budget: Optional[int] = None) -> Optional[Tuple[Scan, str]]:
+        """Scan past ``position`` and fingerprint the whole accumulated span.
+
+        ``prior_digest`` proves, under the same lock, that ``[receipt_start, position)`` is still
+        exactly what the turn delivered; only then does the new digest over
+        ``[receipt_start, end)`` cover delivered bytes only. Returns None when there is nothing
+        new, when the delivered prefix changed, or when the resume point is already at EOF.
+        """
+        key = safe_key(agent_id)
+        if not key or not prior_digest:
+            return None
+        path = self.path(key)
+        try:
+            if not path.stat().st_size:
+                return None
+        except OSError:
+            return None
+        try:
+            with self._lock():
+                try:
+                    stream = path.open("rb")
+                except OSError:
+                    return None
+                with stream:
+                    stat = os.fstat(stream.fileno())
+                    size = stat.st_size
+                    if not 0 <= receipt_start < position <= size:
+                        return None
+                    if _span_digest(stream, receipt_start, position) != prior_digest:
+                        return None
+                    resume = max(int(position), self._position(key, size),
+                                 self._quarantine(key, size, stream=stream))
+                    if resume >= size:
+                        return None
+                    result = _scan_records(stream, resume, size, limit, budget)
+                    # Never advance .qpos here: a bounded pass that rejected bytes must not move
+                    # the resume point past the turn's still-uncommitted delivered prefix, or a
+                    # failed receipt could make the next turn skip those messages. The first scan
+                    # of a turn (no staged span yet) may quarantine; this extension may not.
+                    if result.end <= position:
+                        return None
+                    return result, _span_digest(stream, receipt_start, result.end)
+        except OSError:
+            return None
 
     def _scan(self, agent_id: Any, limit: int, *, issue_token: bool = False,
               budget: Optional[int] = None) -> Tuple[Scan, Optional[str]]:
@@ -610,20 +691,51 @@ class Inbox:
 
 # -- the standalone CLI behind mb-inbox.sh -------------------------------------------------------
 
+# ``send`` options; a leading-dash text must be moved behind ``--`` without swallowing them.
+_SEND_FLAGS = ("--urgent",)
+
+
 def _protect_text(argv: List[str]) -> List[str]:
-    """Let ``send <id> -hello`` send: a text that starts with ``-`` is placed after ``--``."""
-    if len(argv) >= 3 and argv[0] == "send" and argv[2].startswith("-") and argv[2] != "--":
-        return argv[:2] + ["--"] + argv[2:]
-    return argv
+    """Let ``send <id> -alert [--urgent]`` send: a text that starts with ``-`` goes after ``--``.
+
+    ``send`` options are lifted in front of the separator first, so ``send id -text --urgent`` and
+    ``send id --urgent -text`` both parse to the same (agent id, text, urgent) instead of leaving
+    the flag behind ``--`` as a third positional.
+    """
+    if not (len(argv) >= 3 and argv[0] == "send"):
+        return argv
+    flags = [arg for arg in argv[2:] if arg in _SEND_FLAGS]
+    rest = [arg for arg in argv[2:] if arg not in _SEND_FLAGS]
+    if not rest or not rest[0].startswith("-") or rest[0] == "--":
+        return argv  # nothing to protect (or the caller wrote its own separator)
+    return argv[:2] + flags + ["--"] + rest
 
 
-def main(argv: Optional[List[str]] = None, board: Any = None) -> int:
+def _environment_notifier():
+    """A Notifier from ``$HERMES_HOME/config.yaml`` (the gateway's own plugin settings).
+
+    The CLI has no plugin context, so it reads the same ``settings.notify`` subtree and exports
+    the bot token from ``$HERMES_HOME/.env`` into this process only (never printed).
+    """
+    try:  # the plugin package
+        from . import notify
+    except ImportError:  # standalone: python3 inbox.py from the plugin directory
+        import notify
+    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+    config = notify.NotifyConfig.from_home(home)
+    notify.export_env_token(home)
+    return notify.Notifier(config)
+
+
+def main(argv: Optional[List[str]] = None, board: Any = None, notifier: Any = None) -> int:
     """Send, read, and confirm messages over ``$HERMES_HOME``.
 
     Send and read resolve an id through ``board.json`` like ``agents_msg``: a hit uses the
     entry's ``session_id`` (the inbox key), a miss uses the id verbatim. ``board`` is a
     ``registry.Board`` when mb-inbox.sh loaded the package; a standalone ``python3 inbox.py`` run
-    falls back to a read-only view of the same file.
+    falls back to a read-only view of the same file. ``notifier`` is the urgent-copy path; without
+    one, ``--urgent`` builds a Notifier from the gateway config (and is an honest no-op when
+    notify is disabled).
     """
     parser = argparse.ArgumentParser(
         prog="mb-inbox.sh",
@@ -632,6 +744,8 @@ def main(argv: Optional[List[str]] = None, board: Any = None) -> int:
     send = commands.add_parser("send", help="append one message to an agent's inbox")
     send.add_argument("agent_id")
     send.add_argument("text")
+    send.add_argument("--urgent", action="store_true",
+                      help="also send the owner a notify copy of this message (needs notify enabled)")
     read = commands.add_parser(
         "read", help="print unread messages",
         description="Print unread messages; the position token on stderr is for later confirmation.")
@@ -657,13 +771,29 @@ def main(argv: Optional[List[str]] = None, board: Any = None) -> int:
     key = resolve(board, args.agent_id)
     if args.command == "send":
         try:
-            record = box.append(key, "external", args.text)
+            record = box.append(key, "external", args.text, urgent=args.urgent)
         except (OSError, UnicodeError):
             print("mb-inbox: message could not be stored", file=sys.stderr)
             return 1
         if record is None:
             print("mb-inbox: agent id and non-empty text are required", file=sys.stderr)
             return 2
+        if args.urgent:
+            try:
+                if notifier is None:
+                    notifier = _environment_notifier()
+                status = notifier.urgent(sender=record["from"], recipient=args.agent_id,
+                                         text=record["text"])
+            except Exception:  # noqa: BLE001 - the message is stored; the copy is best-effort
+                status = "error"
+            if status == "notify_disabled":
+                print("mb-inbox: urgent copy skipped: notify_disabled", file=sys.stderr)
+            elif status == "rate_limited":
+                print("mb-inbox: urgent copy skipped: urgent_rate_limited", file=sys.stderr)
+            elif status == "queued":
+                notifier.flush()  # a short CLI process must not let the daemon thread die unsent
+            else:
+                print("mb-inbox: urgent copy failed", file=sys.stderr)
         print("%s -> %s" % (record["at"], record["from"]))
         return 0
     try:
@@ -672,7 +802,8 @@ def main(argv: Optional[List[str]] = None, board: Any = None) -> int:
         print("mb-inbox: inbox could not be read", file=sys.stderr)
         return 1
     for record in result.records:
-        print("%s %s -> %s" % (record["at"], record["from"], record["text"]))
+        print("%s %s%s -> %s" % (record["at"], record["from"],
+                                 " [urgent]" if record.get("urgent") else "", record["text"]))
     if result.skipped:
         print("mb-inbox: skipped %d torn segments" % result.skipped, file=sys.stderr)
     if result.remaining:

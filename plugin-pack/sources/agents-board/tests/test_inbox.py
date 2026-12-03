@@ -210,7 +210,7 @@ class InboxHookTest(unittest.TestCase):
         self.assertIsNone(self.hook("sess-b"))
 
     def test_a_quiet_inbox_never_scans_the_file(self):
-        # The addendum's wording: the quiet path is one stat of the inbox plus the position read; the
+        # The quiet path is one stat of the inbox plus bounded reads of the two offset files; the
         # inbox itself is never opened, so scan() must not run.
         self.inbox.append("sess-b", "sess-a", "one")
         self.assertIsNotNone(self.hook("sess-b"))
@@ -432,7 +432,7 @@ class PeekTest(unittest.TestCase):
 
 
 class InboxLatencyTest(unittest.TestCase):
-    """The pre_llm_call budget: one stat plus the position read when quiet (< 5 ms p95), inject path
+    """The pre_llm_call budget: stat + two offset reads when quiet (< 5 ms p95), inject path
     < 50 ms p95."""
 
     def _seed_board(self, board, size):
@@ -478,6 +478,55 @@ class InboxLatencyTest(unittest.TestCase):
                 support.provider_receipt(hooks, "inject-%d" % i, out["context"])
         self.assertLess(self._p95(quiet), 5.0, "quiet-path p95 %.3fms" % self._p95(quiet))
         self.assertLess(self._p95(inject), 50.0, "inject p95 %.3fms" % self._p95(inject))
+
+    def test_llm_request_per_call_paths_are_within_budget(self):
+        """The new per-model-call middleware: quiet (stat + two offset reads) sub-ms p95, inject < 50ms p95."""
+        with tempfile.TemporaryDirectory() as tmp:
+            board = registry.Board(Path(tmp) / "agents")
+            self._seed_board(board, 2000)
+            hooks = plugin.Hooks(support.FakeCtx(), board)
+            for i in range(50):
+                hooks.inbox.append("sess-b", "sess-a", "pending %d" % i)
+            for turn in range(10):
+                tid = "drain-%d" % turn
+                out = hooks.pre_llm_call(session_id="sess-b", user_message="hi", turn_id=tid)
+                support.provider_receipt(hooks, tid, out["context"])
+            quiet = []
+            for turn in range(100):
+                tid = "quiet-%d" % turn
+                hooks.inbox.append("sess-b", "sess-a", "seed %d" % turn)
+                staged = hooks.pre_llm_call(session_id="sess-b", user_message="hi", turn_id=tid)
+                self.assertIsNotNone(staged)
+                for _ in range(3):  # a later model call with no new bytes: stat + offset reads, no scan
+                    start = time.perf_counter()
+                    self.assertIsNone(hooks.llm_request(
+                        request={"messages": [{"role": "user", "content": "hi"}]},
+                        session_id="sess-b", turn_id=tid))
+                    quiet.append((time.perf_counter() - start) * 1000)
+                support.provider_receipt(hooks, tid, staged["context"])
+            inject = []
+            for i in range(100):
+                tid = "inject-%d" % i
+                hooks.inbox.append("sess-b", "sess-a", "first %d" % i)
+                staged = hooks.pre_llm_call(session_id="sess-b", user_message="hi", turn_id=tid)
+                self.assertIsNotNone(staged)
+                hooks.pre_api_request(turn_id=tid, api_request_id="api-1",
+                                      request_messages=[{"role": "user", "content": staged["context"]}])
+                hooks.post_api_request(turn_id=tid, api_request_id="api-1")
+                for j in range(5):
+                    hooks.inbox.append("sess-b", "sess-a", "msg %d/%d" % (i, j))
+                start = time.perf_counter()
+                out = hooks.llm_request(
+                    request={"messages": [{"role": "user", "content": staged["context"]}]},
+                    session_id="sess-b", turn_id=tid)
+                inject.append((time.perf_counter() - start) * 1000)
+                self.assertIsNotNone(out)
+                hooks.pre_api_request(turn_id=tid, api_request_id="api-2",
+                                      request_messages=out["request"]["messages"])
+                hooks.post_api_request(turn_id=tid, api_request_id="api-2")
+                hooks.post_llm_call(turn_id=tid)
+        self.assertLess(self._p95(quiet), 1.0, "llm_request quiet p95 %.3fms" % self._p95(quiet))
+        self.assertLess(self._p95(inject), 50.0, "llm_request inject p95 %.3fms" % self._p95(inject))
 
 
 if __name__ == "__main__":
