@@ -7,59 +7,28 @@ Named kh_int_world: tests/ helper folders share one sys.path, so a shared basena
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import sqlite3
 import subprocess
 import sys
-from typing import Any, Callable
+
+from kh_contract_harness import RecordingContext  # pyright: ignore[reportMissingImports]
 
 QUESTION = "/kanban-ask "
 
 
-class Ctx:
-    """The PluginContext subset heartbeat uses, recorded instead of installed."""
-
-    def __init__(self, settings: dict | None = None):
-        self.settings = dict(settings or {})
-        self.commands: dict[str, Callable] = {}
-        self.cli: dict[str, Any] = {}
-        self.answers: list = []
-        self.asked: list = []
-
-    def get_config(self, key: str, default: Any = None) -> Any:
-        return self.settings.get(key, default)
-
-    def redact_text(self, text: str, *, force: bool = False) -> str:
-        from agent.redact import redact_sensitive_text
-
-        return redact_sensitive_text(text, force=True)
-
-    def ask_choice(self, question: str, choices: list) -> str | None:
-        self.asked.append((question, list(choices)))
-        return self.answers.pop(0) if self.answers else None
-
-    def register_command(self, name: str, handler: Callable, **_: Any) -> None:
-        self.commands[name] = handler
-
-    def register_cli_command(self, name: str, help: str, setup_fn: Callable, handler_fn: Callable, **_: Any) -> None:
-        self.cli[name] = handler_fn
-
-
 class World:
     def __init__(self, env, settings: dict | None = None):
-        import heartbeat
-
-        self.env, self.ctx = env, Ctx(settings)
+        self.env, self.ctx = env, RecordingContext(settings)
         self.asked = self.ctx.asked
-        heartbeat.register(self.ctx)
+        importlib.import_module("heartbeat").register(self.ctx)
 
     def tick(self) -> list[str]:
         """One cron firing through the committed entry; the printed lines."""
-        from heartbeat import tick
-
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            tick.main(self.ctx)
+            importlib.import_module("heartbeat.tick").main(self.ctx)
         return out.getvalue().splitlines()
 
     def ask(self, raw: str, *answers: str) -> str:

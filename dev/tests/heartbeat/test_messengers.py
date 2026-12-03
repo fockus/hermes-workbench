@@ -1,8 +1,7 @@
-"""kanban-heartbeat Task 4: nudge and continue of harness and subagent runs from the cron tick (messengers.py).
+"""Messenger behavior for a policy that explicitly nudges an expired claim, not a merely silent run.
 
-The tick is its own short process: it delivers only what reaches a run without starting a model or a harness step
-there (a harness step of this process; never a teammate, who runs in another process); anything else is the human question naming why.
-Boards are stock ``kanban_db`` on a temporary HERMES_HOME with a frozen clock."""
+The boards are stock Kanban databases in a temporary Hermes home with a frozen clock.
+"""
 
 import sys
 from types import SimpleNamespace
@@ -10,7 +9,8 @@ from types import SimpleNamespace
 import pytest
 from kh_contract_board import Board, kb
 from kh_contract_harness import model_modules
-from kh_fakes import _journal, _run_tick, forget_model_clients
+from kh_fakes import _journal, forget_model_clients
+from kh_fakes import _run_tick as run_tick
 
 MIN = 60
 TEAM, MATE, LEAD = "team-0a1b2c", "alice", "root-lead"
@@ -34,9 +34,13 @@ def _harness_of(runner):
     return lambda: SimpleNamespace(runner_for=lambda task_id: runner)
 
 
+def _run_tick(env, *, executor):
+    return run_tick(env, {"policy": {"claim_expired": "nudge"}}, executor)
+
+
 def _stalled(board, assignee="ultracode-codex", claimer=None, created_by=None):
     task_id = kb().create_task(board.conn, title="stalled %s" % assignee, assignee=assignee, created_by=created_by)
-    assert kb().claim_task(board.conn, task_id, ttl_seconds=6 * 3600, claimer=claimer) is not None
+    assert kb().claim_task(board.conn, task_id, ttl_seconds=10 * MIN, claimer=claimer) is not None
     return task_id
 
 
@@ -178,11 +182,12 @@ def test_absent_plugin_becomes_a_question_and_the_tick_goes_on(hb_env, monkeypat
     hb_env.clock.advance(31 * MIN)
     monkeypatch.setitem(sys.modules, module, None)
 
-    _run_tick(hb_env, executor=_executor())
+    notices = _run_tick(hb_env, executor=_executor())
 
     action, reason = _reason(hb_env, run_id)
     assert action == "ask_human" and why in reason and board.asked(run_id)
-    assert _reason(hb_env, profile_id)[0] == "nudge"
+    assert board.task(profile_id).status == "running"
+    assert sum(profile_id in notice for notice in notices) == 1
 
 
 def test_default_executor_uses_the_messengers():
@@ -227,6 +232,7 @@ def test_harness_step_of_the_loader_copy_of_harness_runner_is_reached(hb_env, mo
         monkeypatch.setitem(sys.modules, "hermes_plugins", types.ModuleType("hermes_plugins"))
     root = Path(harnessrunner.__file__).parent
     spec = importlib.util.spec_from_file_location(name, root / "__init__.py", submodule_search_locations=[str(root)])
+    assert spec and spec.loader
     package = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, package)
     spec.loader.exec_module(package)

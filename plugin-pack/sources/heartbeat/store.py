@@ -20,6 +20,17 @@ CREATE TABLE IF NOT EXISTS questions (
     qid TEXT PRIMARY KEY, board TEXT NOT NULL, task_id TEXT NOT NULL, text TEXT NOT NULL,
     action TEXT NOT NULL, open INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL,
     delivered REAL, reminded INTEGER NOT NULL DEFAULT 0, anchor TEXT);
+CREATE TABLE IF NOT EXISTS silence_notices (
+    board TEXT NOT NULL, task_id TEXT NOT NULL, run_id TEXT NOT NULL, claim TEXT NOT NULL, event_id INTEGER NOT NULL,
+    reported INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (board, task_id, run_id, claim, event_id));
+CREATE TABLE IF NOT EXISTS tracked_runs (
+    attempt TEXT PRIMARY KEY, backend TEXT NOT NULL, worker TEXT NOT NULL, worker_session TEXT NOT NULL,
+    profile TEXT NOT NULL, route TEXT NOT NULL, owner_session TEXT NOT NULL,
+    board TEXT NOT NULL, task TEXT NOT NULL, run INTEGER, claim TEXT NOT NULL,
+    last_progress REAL NOT NULL, phase TEXT NOT NULL DEFAULT 'watch', changed REAL NOT NULL,
+    incident TEXT, reason TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS tracked_runs_card ON tracked_runs (board, task, run);
+CREATE INDEX IF NOT EXISTS tracked_runs_worker ON tracked_runs (profile, backend, worker);
 """
 
 

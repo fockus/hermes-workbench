@@ -82,10 +82,10 @@ def test_complete_and_needs_input_lift_are_refused_from_every_source(hb_env, sou
     from heartbeat import act, policy
 
     board, asked = Board(hb_env), Asked()
-    running = board.claimed("silent run")
+    running = board.dead("dead executor")
     waiting = board.needs_input("owner question", "which branch?")
     hb_env.clock.advance(25 * 3600)
-    executor, stalled = act.Executor(ask=asked), _finding(hb_env, board, running, "no_progress")
+    executor, stalled = act.Executor(ask=asked), _finding(hb_env, board, running, "stale_running")
     for finding, action in ((stalled, "complete"), (_finding(hb_env, board, waiting, "needs_input"), "unblock")):
         decision = policy.Decision(finding, action, "auto", "proposed by %s" % source, source)
 
@@ -95,7 +95,7 @@ def test_complete_and_needs_input_lift_are_refused_from_every_source(hb_env, sou
     assert (board.task(waiting).status, board.task(waiting).block_kind) == ("blocked", "needs_input")
     rows = _journal(hb_env)
     assert len(rows) == 2 and all(a == "ask_human" and "refused" in r for _t, a, r, _s in rows)
-    assert policy.decide(stalled, 0, {"no_progress": "complete"}).action == "ask_human"
+    assert policy.decide(stalled, 0, {"stale_running": "complete"}).action == "ask_human"
 
 
 def _edit_status(board, task_id):
@@ -151,55 +151,28 @@ def test_every_applied_action_leaves_one_heartbeat_comment_and_one_journal_row(h
     _run_tick(hb_env, executor=act.Executor(ask=Asked()))
 
     rows = _journal(hb_env)
-    for task_id, action in ((dead, "reclaim"), (stranded, "ask_human"), (stalled, "nudge"), (looping, "stop")):
+    for task_id, action in ((dead, "reclaim"), (stranded, "ask_human"), (looping, "stop")):
         (comment,) = board.hb_comments(task_id)
         assert HB.match(comment) and comment.startswith("[heartbeat] %s — " % action)
         assert [a for t, a, _r, _s in rows if t == task_id] == [action]
-    assert len(rows) == 4
+    assert len(rows) == 3 and board.hb_comments(stalled) == []
     assert board.task(dead).status == "ready" and board.task(looping).block_kind == "capability"
 
 
-def test_profile_worker_nudge_keeps_its_assignee_and_reclaims(hb_env):
-    board = Board(hb_env)
-    task_id = board.claimed("stalled run")
-    hb_env.clock.advance(31 * MIN)
-
-    _run_tick(hb_env)
-
-    task = board.task(task_id)
-    assert (task.status, task.assignee, task.claim_lock) == ("ready", "coder", None)
-    (comment,) = board.hb_comments(task_id)
-    assert comment.startswith("[heartbeat] nudge — ")
-
-
-@pytest.mark.parametrize("assignee, kind", [("team-alpha", "subagent"), ("ultracode-codex", "harness")])
-def test_run_nudge_with_the_default_messenger_becomes_a_question(hb_env, assignee, kind):
+@pytest.mark.parametrize("assignee", ["coder", "team-alpha", "ultracode-codex"])
+def test_silence_never_calls_messenger_or_ask_even_with_a_nudge_override(hb_env, assignee):
     from heartbeat import act
 
-    board, asked = Board(hb_env), Asked()
-    task_id = board.claimed("team card", assignee=assignee)
+    board, messenger, asked = Board(hb_env), Messenger(), Asked()
+    task_id = board.claimed("stalled run", assignee=assignee)
+    before = board.snapshot(task_id)
     hb_env.clock.advance(31 * MIN)
 
-    _run_tick(hb_env, executor=act.Executor(ask=asked))
+    _run_tick(hb_env, {"policy": {"no_progress": "nudge"}}, act.Executor(messenger=messenger, ask=asked))
 
-    assert board.task(task_id).status == "running"
-    assert [t for t, _q in asked.calls] == [task_id]
-    ((_t, action, reason, _s),) = _journal(hb_env)
-    assert action == "ask_human" and "no messenger for %s run" % kind in reason
-
-
-def test_run_nudge_goes_through_an_injected_messenger(hb_env):
-    from heartbeat import act
-
-    board, messenger = Board(hb_env), Messenger()
-    task_id = board.claimed("team card", assignee="team-alpha")
-    hb_env.clock.advance(31 * MIN)
-
-    _run_tick(hb_env, executor=act.Executor(messenger=messenger, ask=Asked()))
-
-    assert [c[:2] for c in messenger.calls] == [("nudge", task_id)]
-    assert board.task(task_id).status == "running"
-    assert [a for _t, a, _r, _s in _journal(hb_env)] == ["nudge"]
+    assert board.snapshot(task_id) == before
+    assert messenger.calls == asked.calls == []
+    assert board.hb_comments(task_id) == _journal(hb_env) == []
 
 
 def test_config_row_set_to_none_leaves_its_kind_unclassified_and_untouched(hb_env):
@@ -227,7 +200,7 @@ def test_action_disabled_by_the_probe_is_not_called_and_becomes_a_question(hb_en
     decision = policy.decide(_finding(hb_env, board, task_id, "stale_running"), 0)
     monkeypatch.setattr(kb(), "reclaim_task", lambda *a, **k: called.append(a))
 
-    act.Executor(ask=asked).apply(board.conn, decision, _tick(hb_env, disabled={"reclaim"}))
+    act.Executor(ask=asked).apply(board.conn, decision, _tick(hb_env, disabled=frozenset({"reclaim"})))
 
     assert called == [] and board.task(task_id).status == "running"
     assert [t for t, _q in asked.calls] == [task_id]

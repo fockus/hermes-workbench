@@ -835,7 +835,7 @@
     {
       "name": "harness-runner",
       "state": "not-enabled",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "license": "owner-authored; no new license granted",
       "channel": "packaged",
       "path": "standalone/harness-runner/harnessrunner",
@@ -845,11 +845,11 @@
     {
       "name": "heartbeat",
       "state": "enabled",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "license": "owner-authored; no new license granted",
       "channel": "packaged",
       "path": "sources/heartbeat",
-      "requirements": "Local Kanban. Scheduling/delivery is an independent opt-in; no cron job or destination is copied.",
+      "requirements": "Local Kanban. Scheduling and gateway injection are separate opt-ins; no cron job or destination is copied.",
       "python_dependencies": []
     },
     {
@@ -1783,7 +1783,7 @@
     "standalone-runtime": [
       {
         "name": "harness-runner",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "path": "standalone/harness-runner",
         "command": "workbench harnessrunner",
         "requirements": "Pinned Workbench Hermes and Memory Bank, operator supplied Pi Workbench 1.6.1, Node and an isolated Pi account profile.",
@@ -1831,7 +1831,18 @@
     "heartbeat": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
       "source_directory": "heartbeat",
-      "tree": "6030c5082c168479bce59b9c908d3571189f127c"
+      "tree": "6030c5082c168479bce59b9c908d3571189f127c",
+      "working_tree_edits": [
+        "__init__.py",
+        "act.py",
+        "delivery.py",
+        "detect.py",
+        "escalation.py",
+        "messengers.py",
+        "plugin.yaml",
+        "store.py",
+        "tick.py"
+      ]
     },
     "cache-monitor": {
       "commit": "d0d354d708136a14ce6913d71c4fd4bba217b660",
@@ -1882,6 +1893,10 @@
       "commit": "f53fa758cb6660c828e39c7a76f988a6f52be3ef",
       "source_directory": "harnessrunner",
       "tree": "23d86cccb6a6bb255d4128e1ebd2c36eb11a117b",
+      "working_tree_edits": [
+        "plugin.yaml",
+        "runner.py"
+      ],
       "additional_source_blobs": {
         "scripts/uc": "388078868e19933fdfa886dde252d3ba3d55eebd"
       },

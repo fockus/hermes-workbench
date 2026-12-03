@@ -4,8 +4,11 @@ reader. The frozen contract board reads ``/heartbeat <qid>``, which stock Hermes
 from __future__ import annotations
 
 import contextlib
+import importlib
 import re
 import sqlite3
+
+from kh_contract_harness import RecordingContext  # pyright: ignore[reportMissingImports]
 
 QID = re.compile(r"/kanban-ask\s+([a-z0-9]+)")
 
@@ -43,25 +46,12 @@ def journal(env, task_id: str) -> list[tuple]:
 TOKEN = "tok-HB-0123456789"
 
 
-class Ctx:
-    """The PluginContext subset ``/kanban-ask`` uses: ``ask_choice`` answers from a script and records the
-    question; ``redact_text`` masks ``TOKEN``."""
+class Ctx(RecordingContext):
+    """The stock recording context with a deterministic token mask for question tests."""
 
     def __init__(self, settings=None, answers=()):
-        self.settings, self.answers, self.asked, self.commands = dict(settings or {}), list(answers), [], {}
-
-    def get_config(self, key, default=None):
-        return self.settings.get(key, default)
-
-    def register_cli_command(self, *args, **kwargs):
-        return None
-
-    def register_command(self, name, handler, description="", **kwargs):
-        self.commands[name] = handler
-
-    def ask_choice(self, question, choices):
-        self.asked.append((question, list(choices)))
-        return self.answers.pop(0) if self.answers else None
+        super().__init__(settings)
+        self.answers.extend(answers)
 
     def redact_text(self, text, *, force=False):
         return text.replace(TOKEN, "***")
@@ -69,8 +59,6 @@ class Ctx:
 
 def command(raw, *answers, settings=None):
     """``/kanban-ask <raw>`` through ``register(ctx)``; returns ``(reply, ctx)``."""
-    import heartbeat
-
     ctx = Ctx(settings, answers)
-    heartbeat.register(ctx)
+    importlib.import_module("heartbeat").register(ctx)
     return ctx.commands["kanban-ask"](raw) or "", ctx

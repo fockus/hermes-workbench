@@ -22,6 +22,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from typing import Protocol, TypedDict, cast
 
 from . import backstop, fallback, guard, limits, observe, stale, uc
 from .adapters import Event, get_adapter
@@ -47,6 +48,17 @@ Observer = Callable[[str, Event], None]
 _RUNNERS: weakref.WeakSet = weakref.WeakSet()  # every Runner of this process, for the harness_* tools
 
 
+class _ModeFields(TypedDict, total=False):
+    mode: str
+
+
+class _RunTracker(Protocol):
+    def load(self, task: str) -> dict | None: ...
+    def save(self, task: str, **fields) -> bool: ...
+    def observe(self, event: Event) -> None: ...
+    def finished(self) -> None: ...
+
+
 class Runner:
     def __init__(self, hooks: Sequence[Hook] = (), observers: Sequence[Observer] = (),
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
@@ -63,7 +75,7 @@ class Runner:
         with self._lock:
             return task_id in self._active
 
-    def pi_state(self, task_id: str, request_id: str) -> dict:
+    def pi_state(self, task_id: str, request_id: str, *, heartbeat: tuple[str, str] | None = None) -> dict:
         with self._lock:
             active = self._active.get(task_id)
         if active is None:
@@ -79,6 +91,12 @@ class Runner:
             try:
                 with active.lock:
                     if active.stopped or active.run is not run:
+                        return False
+                if heartbeat is not None:
+                    attempt, session = heartbeat
+                    record = self.sessions.load(task_id) or {}
+                    if (run.launch.session_id != session or record.get("heartbeat_attempt") != attempt
+                            or record.get("pgid") != run.proc.pid):
                         return False
                 return run.write(line, timeout=PI_STATE_TIMEOUT, wait=False)
             finally:
@@ -124,8 +142,8 @@ class Runner:
         try:
             with self._lock:
                 active = self._active[task] = Live()
-            mode_fields = {"mode": "standalone"} if standalone else {}
-            self.sessions.save(task, state="starting", generation=generation, pgid=None,
+            mode_fields: _ModeFields = {"mode": "standalone"} if standalone else {}
+            self.sessions.save(task, state="starting", generation=generation, pgid=None, heartbeat_attempt=None,
                                **mode_fields)
             self.progress.start(step)
             result, snap = None, None
@@ -194,7 +212,18 @@ class Runner:
                 step.task_id, unless=STOPPED, single_attempt=True, spec=spec_record(step)):
             return failed(step, "stopped", EXIT_STOPPED), None
         active.adapter = get_adapter(step.harness)
-        result, out = active.drive(step, ready, self.sessions, self._observe, single_attempt=single_attempt)
+        tracker = None if standalone else _heartbeat_tracker(self.sessions, step)
+        try:
+            def observed(task, event, pinned):
+                if tracker is not None:
+                    tracker.observe(event)
+                self._observe(task, event, pinned)
+
+            sessions = self.sessions if tracker is None else cast(SessionStore, tracker)
+            result, out = active.drive(step, ready, sessions, observed, single_attempt=single_attempt)
+        finally:
+            if tracker is not None:
+                tracker.finished()
         if single_attempt or out is None or result.exit_status in (0, EXIT_STOPPED, EXIT_TIMEOUT):
             return result, None
         return result, limits.classify(ready.profile, result.reply, out.resets_at, self.clock())
@@ -279,7 +308,23 @@ class Runner:
         except BaseException:
             claim.release()
             raise
-        return self._run(step, claim, *((record.get("resumes_at"), record.get("route")) if paused else ()))
+        return self._run(step, claim, until=record.get("resumes_at") if paused else None,
+                         saved=record.get("route") if paused else None)
+
+
+def _heartbeat_tracker(sessions: SessionStore, step: StepSpec) -> _RunTracker | None:
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        manager = get_plugin_manager()
+        for entry in manager._plugins.values():
+            manifest = entry.manifest
+            if entry.enabled and manifest.name == "heartbeat" and manifest.source in ("user", "bundled"):
+                track = getattr(entry.module, "track_harness", None)
+                return cast(_RunTracker | None, track(manager, sessions, step)) if callable(track) else None
+    except Exception:
+        logger.debug("heartbeat integration unavailable", exc_info=True)
+    return None
 
 
 def _oauth_only_step(step: StepSpec) -> bool:

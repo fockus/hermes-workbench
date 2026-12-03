@@ -6,9 +6,8 @@ events read for that very call, so the executor can tell when the task changed s
 
 Own rules (thresholds from config.py):
 
-* ``no_progress`` - running with no new event (comments are events) for 30 min. ``ponytail: workspace
-  diffs are not read; a worker that edits files without a comment or event for 30 min is nudged. Upgrade:
-  compare the workspace git tree once harness runs report it.``
+* ``no_progress`` - running without a new activity event for 30 min. Process heartbeats and the watchdog's
+  own comments are not activity. Proven backend bindings track their own structured progress separately.
 * ``unassigned`` - ready or todo with no assignee for 1 h since its last event; the findings of a card with no
   assignee carry its parent card's assignee profile as the lane (``parent_role``, AGR-072), empty when there is
   none, so ``assign`` has a role or becomes the human question;
@@ -84,11 +83,17 @@ def parent_role(conn, graph, by_id: dict) -> str:
         return ""
 
 
+def progress_events(events: list) -> list:
+    return [event for event in events if event.kind != "heartbeat" and not (
+        event.kind == "commented" and isinstance(event.payload, dict) and event.payload.get("author") == "heartbeat")]
+
+
 def own_rules(task, events: list, now: float, limits: Thresholds) -> list[tuple[str, str]]:
     """``(kind, detail)`` for every own rule the task meets at ``now``."""
     found = []
     idle = now - _since(task, events)
     if task.status == "running":
+        idle = now - _since(task, progress_events(events))
         if task.claim_expires is not None and now >= task.claim_expires and task.assignee and not _profile_worker(task.assignee):
             found.append(("claim_expired", "claim of %s expired %d min ago" % (
                 task.assignee or "nobody", (now - task.claim_expires) // 60)))

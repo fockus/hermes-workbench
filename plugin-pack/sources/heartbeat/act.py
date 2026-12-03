@@ -30,7 +30,7 @@ from typing import Callable, Protocol
 
 import hermes_cli.kanban_db as kb
 
-from . import messengers, policy, probe, questions
+from . import escalation, messengers, policy, probe, questions
 from .detect import fingerprint
 
 AUTHOR = "heartbeat"
@@ -100,21 +100,26 @@ class Executor:
     def act(self, conn, decisions: list, tick) -> None:
         """The tick's act port: the first decision that settles a task wins; the rest of its tick is skipped."""
         settled = set()
-        # an owner's needs_input text beats the generic stock stuck_in_blocked line; the sort is stable
-        for decision in sorted(decisions, key=lambda d: d.finding.kind != "needs_input"):
+        # Stock diagnoses remain actionable independently of silence.
+        for decision in sorted(decisions, key=lambda d: (d.finding.kind != "needs_input",
+                                                         d.finding.kind == "no_progress")):
             key = (decision.finding.board, decision.finding.task_id)
             if key not in settled and self.apply(conn, decision, tick) != "unclassified":
                 settled.add(key)
 
     def apply(self, conn, decision, tick) -> str:
-        """``dropped`` | ``unclassified`` | ``asked`` | ``applied`` | ``not_carried_out`` (a user approval)."""
+        """Stock decision result, or ``reported`` when silence was routed without a board action."""
         f = decision.finding
         task = kb.get_task(conn, f.task_id)
-        now = fingerprint(task, kb.list_events(conn, f.task_id)) if task is not None else "gone"
+        events = kb.list_events(conn, f.task_id) if task is not None else []
+        now = fingerprint(task, events) if task is not None else "gone"
         if now != f.fingerprint:
             tick.store.journal(f.board, f.task_id, "drop", "task changed since detection (%s -> %s)"
                                % (f.fingerprint, now), decision.source)
             return "dropped"
+        if f.kind == "no_progress":
+            escalation.silence(tick, f.board, task, events)
+            return "reported"
         if decision.klass == "unclassified":  # left for the supervisor harness (Task 7)
             return "unclassified"
         refused = decision.action in policy.FORBIDDEN

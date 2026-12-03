@@ -36,7 +36,9 @@ class Board:
         self.conn = connect(board=slug) if slug else connect()
 
     def task(self, task_id: str):
-        return kb().get_task(self.conn, task_id)
+        task = kb().get_task(self.conn, task_id)
+        assert task is not None, f"fixture card {task_id} not found"
+        return task
 
     def create(self, title: str, assignee: str | None = "coder", body: str | None = None) -> str:
         return kb().create_task(self.conn, title=title, assignee=assignee, body=body)
@@ -127,6 +129,7 @@ class LockHolder:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.proc = subprocess.Popen([sys.executable, "-I", "-c", self.SCRIPT, str(path)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.proc.stdout is not None
         assert self.proc.stdout.readline().strip() == "locked", "lock holder did not start"
 
     def release(self) -> None:

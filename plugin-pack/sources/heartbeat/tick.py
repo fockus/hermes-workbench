@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import act as executor
-from . import policy, probe, questions
+from . import escalation, policy, probe, questions
 from .store import Store
 
 SKIPPED = "skipped: the previous heartbeat tick is still running"
@@ -70,9 +70,7 @@ def state_dir() -> Path:
     from hermes_constants import get_default_hermes_root
 
     # the Hermes root, not the profile home: boards are shared by every profile and so is their store
-    path = get_default_hermes_root() / "heartbeat"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return get_default_hermes_root() / "heartbeat"
 
 
 def _boards(disabled: frozenset) -> list[str]:
@@ -117,13 +115,16 @@ def _pass(ctx, ports: Ports, state: Path) -> list[str]:
                 if conn is not None:
                     ports.act(conn, ports.route(ports.detect(conn, slug, tick), tick), tick)
                     questions.adopt(conn, slug, tick)
+    escalation.advance(tick)
     lines.extend(ports.deliver(tick))
+    lines.extend(escalation.notifications(tick))
     return lines
 
 
 def run(ctx, ports: Ports | None = None) -> list[str]:
     """One tick; returns the lines to print (the cron job delivers them)."""
     state = state_dir()
+    state.mkdir(parents=True, exist_ok=True)
     with open(state / "tick.lock", "a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

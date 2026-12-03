@@ -6,6 +6,8 @@ load lazily from the handler, so registering the plugin costs a Hermes process n
 
 from __future__ import annotations
 
+from functools import partial
+
 HELP = "Kanban heartbeat: find stuck tasks on every board (tick), install its cron job, show its state"
 
 
@@ -16,7 +18,27 @@ def _setup(parser) -> None:
     sub.add_parser("status", help="show the cron job, the stock contract probe and the journal size")
 
 
+def track_harness(manager, sessions, step):
+    from .delivery import harness_tracker
+
+    return harness_tracker(manager, sessions, step)
+
+
 def register(ctx) -> None:
+    def dispatch(**kwargs):
+        from .delivery import dispatch
+
+        dispatch(ctx, **kwargs)
+
+    def child_event(kind, **kwargs):
+        from .delivery import child_event
+
+        return child_event(ctx, kind, **kwargs)
+
+    ctx.register_hook("on_kanban_dispatch_tick", dispatch)
+    for hook, kind in (("pre_llm_call", "start"), ("post_tool_call", "progress"), ("post_llm_call", "finish")):
+        ctx.register_hook(hook, partial(child_event, kind))
+
     def handle(args) -> None:
         command = getattr(args, "heartbeat_command", None)
         if command == "tick":

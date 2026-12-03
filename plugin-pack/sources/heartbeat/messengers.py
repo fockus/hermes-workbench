@@ -16,11 +16,18 @@ and state, so the question names why) and a ``runner_for`` lookup; the defaults 
 from __future__ import annotations
 
 import importlib
+import logging
+import sqlite3
 import sys
+import time
+import uuid
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from . import escalation
+
 CONTINUE = "[heartbeat] continue"
+LOG = logging.getLogger(__name__)
 
 
 class Undelivered(Exception):
@@ -55,6 +62,89 @@ def _harness_runners() -> Any:
     # each copy keeps its own registry of Runners: the step runs in whichever made it
     return SimpleNamespace(runner_for=lambda task_id: next(
         (runner for runner in (copy.runner_for(task_id) for copy in copies) if runner is not None), None))
+
+
+def probe_worker(binding) -> bool:
+    """Only a matching, process-local Pi RPC may be used for a worker status request."""
+    if binding.backend != "pi":
+        return False
+    try:
+        runner = _harness_runners().runner_for(binding.worker)
+        status = getattr(runner, "pi_state", None)
+        if not callable(status):
+            return False
+        response = status(binding.worker, "state-" + uuid.uuid4().hex,
+                          heartbeat=(binding.attempt, binding.worker_session))
+        return isinstance(response, dict) and response.get("success") is True
+    except Undelivered:
+        return False
+
+
+def harness_attempt_matches(binding) -> bool | None:
+    known = False
+    for module in _loaded("harness_runner", "harnessrunner", "store"):
+        record = module.SessionStore().load(binding.worker)
+        if isinstance(record, dict):
+            known = True
+            if (record.get("state") == "running" and record.get("heartbeat_attempt") == binding.attempt
+                    and record.get("session_id") == binding.worker_session and record.get("harness") == binding.backend):
+                return _same_process(module.__package__, record)
+    return False if known else None
+
+
+def _same_process(package: str, record: dict) -> bool | None:
+    pid, started = record.get("pgid"), record.get("started")
+    if type(pid) is not int or pid <= 0 or not isinstance(started, str) or not started:
+        return None
+    ownership = importlib.import_module(package + ".ownership")
+    return True if ownership.process_start(pid) == started else None
+
+
+class HarnessTracker:
+    """Observe the persisted PID/session publication from Live.drive, never its pre-launch state."""
+
+    def __init__(self, sessions, store, step, owner):
+        self.sessions, self.store, self.step, self.owner = sessions, store, step, owner
+        self.attempt = None
+
+    def load(self, task):
+        return self.sessions.load(task)
+
+    def save(self, task, **fields):
+        sid, pid = fields.get("session_id"), fields.get("pgid")
+        if not (isinstance(pid, int) and pid > 0 and sid and fields.get("started")):
+            return self.sessions.save(task, **fields)
+        attempt = uuid.uuid4().hex
+        if not self.sessions.save(task, heartbeat_attempt=attempt, **fields):
+            return False
+        self.finished()
+        profile, route, owner_session = self.owner
+        binding = escalation.Binding(attempt, self.step.harness, task, sid, profile, route, owner_session)
+        try:
+            escalation.started(self.store, binding, time.time())
+            self.attempt = attempt
+        except (OSError, sqlite3.Error):
+            LOG.warning("heartbeat could not persist harness start receipt")
+        return True
+
+    def observe(self, event):
+        kind = (event.raw or {}).get("type")
+        progress = ((self.step.harness == "claude-code" and kind == "assistant") or
+                    (self.step.harness == "pi" and kind in ("tool_execution_end", "message_end")))
+        if event.kind == "progress" and progress:
+            self._evidence()
+
+    def finished(self):
+        self._evidence(finished=True)
+        self.attempt = None
+
+    def _evidence(self, *, finished=False):
+        if self.attempt is None:
+            return
+        try:
+            escalation.evidence(self.store, self.attempt, time.time(), finished=finished)
+        except (OSError, sqlite3.Error):
+            LOG.warning("heartbeat could not persist harness evidence")
 
 
 class Messengers:
