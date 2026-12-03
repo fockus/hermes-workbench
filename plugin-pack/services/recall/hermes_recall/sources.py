@@ -242,9 +242,12 @@ def session_ids(profile_home: Path) -> set[str] | None:
     return None if rows is None else {sid for (sid,) in rows}
 
 
-def session_origins(profile_home: Path) -> dict[str, str]:
-    """Session id -> where it was held (``cli``, ``telegram``, ``subagent``, ...)."""
-    return {sid: origin or "" for sid, origin in _read(Path(profile_home) / "state.db", "SELECT id, source FROM sessions") or []}
+def session_origins(profile_home: Path) -> dict[str, str] | None:
+    """Session id -> where it was held (``cli``, ``telegram``, ``subagent``, ...); None when ``state.db`` is missing
+    or unreadable (never take that for "every session was deleted")."""
+    db = Path(profile_home) / "state.db"
+    rows = _read(db, "SELECT id, source FROM sessions") if db.is_file() else None
+    return None if rows is None else {sid: origin or "" for sid, origin in rows}
 
 
 def session_project(profile_home: Path, session_id: str) -> str | None:

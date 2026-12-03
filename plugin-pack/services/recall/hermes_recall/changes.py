@@ -8,7 +8,7 @@ index (its passages overlap and are cut). ``marks`` maps a ref to the ``mark`` t
 * a bank file with another content hash gives its whole text.
 
 Sources come oldest first until their texts pass ``limit`` characters (always at least one); ``more`` says some are
-left, and ``sessions`` names every session that exists, so the caller can forget the deleted ones. Every text passes the redactor bound to its profile, as the index does, so a caller may send it to a model.
+left, and ``sessions`` names every session that exists (None: unknown), so the caller can forget the deleted ones. Every text passes the redactor bound to its profile, as the index does, so a caller may send it to a model.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def changes(indexer: "Indexer", profile: str, marks: Mapping[str, str], settled_
                 continue
             messages = _new_messages(session, marks.get(session.id))
             found.append({"kind": "session", "ref": session.id, "label": session.id, "project_id": session.project_id,
-                          "origin": origins.get(session.id, ""), "mark": _mark(session), "updated_at": session.updated_at,
+                          "origin": (origins or {}).get(session.id, ""), "mark": _mark(session), "updated_at": session.updated_at,
                           "messages": messages})
         for doc in sources.documents(indexer.home, profile) or []:
             if doc.kind != "memory_bank":
@@ -85,4 +85,4 @@ def changes(indexer: "Indexer", profile: str, marks: Mapping[str, str], settled_
             source["messages"] = [{"role": role, "text": _redact(text), "ts": ts} for role, text, ts in source["messages"]]
             taken.append(source)
             size += length
-    return {"sources": taken, "more": len(taken) < len(found), "sessions": sorted(origins)}
+    return {"sources": taken, "more": len(taken) < len(found), "sessions": None if origins is None else sorted(origins)}

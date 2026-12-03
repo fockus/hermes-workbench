@@ -96,7 +96,8 @@ def _read(home: Path, client: Any, llm: Any, profile: str, state: State, report:
                 report.read += 1
             state.marks[source["ref"]] = source["mark"]
             state.save()
-        forget_deleted(home, set(answer["sessions"]))
+        if answer["sessions"] is not None:  # None: state.db could not be read, so nothing counts as deleted
+            forget_deleted(home, set(answer["sessions"]))
 
 
 def _judge(home: Path, llm: Any, state: State, report: Report, deadline: float, model: str | None) -> None:

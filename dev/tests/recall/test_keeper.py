@@ -187,8 +187,14 @@ def test_merge_keeps_the_replaced_wording_and_both_sources(home):
     assert card.before == ["2026-10-01: old text about sqlite writer"] and out.updated[0].id == "m0001"
 
 
+def test_a_reason_nobody_gave_is_not_made_up(home):
+    _, lib = ruled(home, judged(add(why="useful to know")), candidate())
+
+    assert lib.cards["m0001"].why == ""
+
+
 def test_low_scores_bad_sections_and_unknown_targets_never_reach_the_files(home):
-    out, lib = ruled(home, judged(add(1, useful=2), add(2, section="../../etc"), {"n": 3, "do": "merge", "into": "m0404"},
+    out, lib = ruled(home, judged(add(1, useful=3), add(2, section="../../etc"), {"n": 3, "do": "merge", "into": "m0404"},
                                   {"n": 4, "do": "drop"}), *(candidate(n) for n in range(1, 5)))
 
     assert lib.cards == {} and out.dropped == 4
@@ -200,6 +206,18 @@ def test_links_between_candidates_of_one_batch_become_card_links(home):
 
     assert lib.cards["m0001"].links == [("because", "m0002")]
     assert "- because [[m0002]] Second" in lib.cards["m0001"].path.read_text()
+
+
+def test_a_crowded_section_is_named_and_its_cards_move_into_subsections(home):
+    for n in range(1, judge.CROWDED + 2):
+        stored(home, "m%04d" % n, links=[("related", "m0001")] if n == 2 else [])
+    lib = library(home)
+    assert "ПЕРЕПОЛНЕННЫЙ РАЗДЕЛ infra, карточек прямо в нём 16" in judge._prompt([candidate()], [], lib)
+
+    _, lib = ruled(home, judged(placed=[{"id": "m0001", "section": "infra/sqlite"}, {"id": "m0002", "section": "../x"}]), candidate())
+
+    assert lib.cards["m0001"].section == "infra/sqlite" and lib.cards["m0002"].section == "infra"
+    assert lib.cards["m0001"].path.is_file() and len(lib.cards) == 16 and lib.cards["m0002"].links == [("related", "m0001")]
 
 
 def test_a_candidate_the_judge_passed_over_is_asked_about_once_more(home):
@@ -244,6 +262,16 @@ def test_a_model_failing_on_the_second_chat_keeps_what_the_first_gave(home):
     assert set(run.State(home).marks) == {"s1"} and len(library(home).active()) == 1
 
 
+def test_unreadable_session_list_deletes_no_description(home):
+    service = Service(session())
+    run.keep(home, service, Llm([extracted()]))
+    service.changes = lambda *_a: {"sources": [], "more": False, "sessions": None}
+
+    run.keep(home, service, Llm())
+
+    assert distill.description_path(home, "s1").exists()
+
+
 # --- files a person edits ------------------------------------------------------------------------------
 
 def test_a_card_survives_a_round_trip_and_a_hand_edit(home):
@@ -278,12 +306,27 @@ def test_descriptions_of_deleted_chats_go_and_a_continued_chat_adds_topics(home)
     assert not distill.description_path(home, "s2").exists()
 
 
+def test_remember_refuses_when_the_project_is_unknown(home):
+    from recall.plugin.scope import Unreadable
+
+    def unreadable(strict=False):
+        if strict:
+            raise Unreadable("projects.db is locked")
+        return {"kind": "general"}
+
+    made = CardTool(home, unreadable, str)
+
+    assert "locked" in json.loads(made.handle({"action": "remember", "title": "T", "text": "x"}))["error"]
+    assert not library(home).cards
+    assert "saved" in json.loads(made.handle({"action": "remember", "title": "T", "text": "x", "everywhere": True}))
+
+
 # --- memory_card ----------------------------------------------------------------------------------------
 
 @pytest.fixture
 def tool(home):
     ctx = FakeCtx("http://127.0.0.1:1", home)
-    made = CardTool(home, lambda: {"kind": "general"}, lambda text: ctx.redact_text(text, force=True))
+    made = CardTool(home, lambda **_kw: {"kind": "general"}, lambda text: ctx.redact_text(text, force=True))
     return lambda **args: json.loads(made.handle(args))
 
 

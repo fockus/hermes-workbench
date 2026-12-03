@@ -63,6 +63,12 @@ def test_an_active_session_waits_and_the_limit_leaves_the_rest_for_later(recall_
         assert [s["ref"] for s in _ask(srv, _marks(first), limit=150)["sources"]] == ["s2"]
 
 
+def test_a_missing_state_db_is_not_an_empty_list_of_sessions(recall_home):
+    write(recall_home / ".memory-bank" / "a.md", "# A\nfirst\n")
+    with serve(recall_home) as srv:
+        assert _ask(srv)["sessions"] is None
+
+
 def test_malformed_requests_are_refused(recall_home):
     with serve(recall_home) as srv:
         for body in ({"profile": "default"}, {"profile": "default", "settled_before": 1, "marks": []},
