@@ -16,6 +16,7 @@ from . import schema, stale, uc
 from .adapters import Adapter, Event
 from .api import StepResult, StepSpec
 from .fallback import RESUME_PROMPT
+from .kanban import KanbanGrant
 from .ownership import process_start
 from .prepare import Prepared
 from .process import EXIT_STOPPED, EXIT_TIMEOUT, IDLE_DEFAULT, Outcome, Run, collect
@@ -35,6 +36,7 @@ def _finish(sessions: SessionStore, task: str, base: dict, reply: str, session: 
 
 @dataclass
 class Live:
+    grant: KanbanGrant | None = field(default=None, kw_only=True)
     adapter: Adapter | None = None
     run: Run | None = None
     queued: list[str] = field(default_factory=list)
@@ -68,6 +70,8 @@ class Live:
 
     def send(self, task_id: str, text: str, mode: str) -> None:
         with self.lock:
+            if self.grant is not None:
+                raise ValueError("Kanban-bound step refuses sends and queued follow-ups")
             if self.closed:
                 raise ValueError("step %s is not running" % task_id)
             run = self.run
@@ -104,7 +108,13 @@ class Live:
         single_attempt: bool,
     ) -> tuple[StepResult, Outcome | None]:
         plan, env, base = ready.plan, ready.env, ready.base
+        if plan is None or env is None or self.adapter is None:
+            raise ValueError("a prepared adapter, plan and environment are required")
         task, timeouts, tokens = step.task_id, 0, None
+        if self.grant is not None:
+            single_attempt = True
+            if plan.prompt != self.grant.prompt or (step.harness == "claude-code" and plan.prompt_file):
+                raise ValueError("bound work must be sent only through first stdin, never argv")
         while True:
             launch = self.adapter.launch(plan)  # first: the stop check below is the last thing before the spawn
             if self.stopped or not sessions.save(task, unless=STOPPED, harness=step.harness, state="running",
@@ -112,7 +122,11 @@ class Live:
                                                         resumes_at=None):
                 self.close()  # a stop recorded since the last launch: never launch over it
                 return _finish(sessions, task, base, "stopped", plan.session_id, tokens, EXIT_STOPPED), None
+            if self.grant is not None:
+                self.grant.before_spawn()
+                self.grant.check_owner()
             run = Run(launch, step.cwd, env, step.hard_timeout)
+            fed = False
             try:
                 with self.writing:  # a steer waits for the first message
                     with self.lock:
@@ -122,11 +136,23 @@ class Live:
                     if self.stopped or not recorded:  # a stop that came between the check and the spawn
                         run.stop()
                     else:
-                        run.feed(launch.stdin)
-                out = collect(run, launch, self.adapter.live, step.idle_timeout, step.hard_timeout,
-                              lambda event: on_event(task, event, launch.session_id))
+                        if self.grant is not None:
+                            self.grant.check_current()
+                            self.grant.check_owner()
+                        fed = run.feed(launch.stdin)
+                if self.grant is None:
+                    out = collect(run, launch, self.adapter.live, step.idle_timeout, step.hard_timeout,
+                                  lambda event: on_event(task, event, launch.session_id))
+                else:
+                    out = collect(run, launch, self.adapter.live, step.idle_timeout, step.hard_timeout,
+                                  lambda event, pinned=launch.session_id: on_event(task, event, pinned),
+                                  watch_idle=False, lease=self.grant.refresh)
             finally:
+                if self.grant is not None and not fed:
+                    run.close_input()  # stop must not send a Pi abort before authorized stdin
                 run.close()
+                if self.grant is not None:
+                    self.grant.settle(run.proc.pid, run.proc.returncode)
             session = out.session_id or plan.session_id
             tokens = out.tokens if tokens is None else tokens + (out.tokens or 0)
             follow = self.unpublish()
@@ -146,8 +172,10 @@ class Live:
                 plan = replace(plan, session_id=session, prompt=follow)
                 continue
             self.close()
-            reply, status, given_up = uc.verdict(plan.workdir, *out.verdict(plan.binary))  # `uc fail` fails the step
+            reply, status = out.verdict(plan.binary)
+            reply, status, given_up = uc.verdict(plan.workdir, reply, status)  # `uc fail` fails the step
             if status == 0 and step.output_schema is not None:  # validated once, never retried
+                assert out.result is not None
                 structured, errors = schema.validate(step.output_schema, out.result.structured, reply)
                 base = {**base, "structured": structured, "schema_errors": errors}
             # a given-up step is never classified: its reason is the harness's text, not a limit the harness hit

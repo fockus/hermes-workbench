@@ -88,6 +88,13 @@ def harness_attempt_matches(binding) -> bool | None:
             known = True
             if (record.get("state") == "running" and record.get("heartbeat_attempt") == binding.attempt
                     and record.get("session_id") == binding.worker_session and record.get("harness") == binding.backend):
+                if binding.board:
+                    from hermes_cli.kanban_db_dispatch import _process_fingerprint  # pyright: ignore[reportMissingImports]
+
+                    pid = binding.worker_pid
+                    if (type(pid) is not int or record.get("pgid") != pid
+                            or _process_fingerprint(pid) != binding.worker_fingerprint):
+                        return None
                 return _same_process(module.__package__, record)
     return False if known else None
 
@@ -103,8 +110,9 @@ def _same_process(package: str, record: dict) -> bool | None:
 class HarnessTracker:
     """Observe the persisted PID/session publication from Live.drive, never its pre-launch state."""
 
-    def __init__(self, sessions, store, step, owner):
+    def __init__(self, sessions, store, step, owner, *, grant=None):
         self.sessions, self.store, self.step, self.owner = sessions, store, step, owner
+        self.grant = grant
         self.attempt = None
 
     def load(self, task):
@@ -114,16 +122,24 @@ class HarnessTracker:
         sid, pid = fields.get("session_id"), fields.get("pgid")
         if not (isinstance(pid, int) and pid > 0 and sid and fields.get("started")):
             return self.sessions.save(task, **fields)
+        if self.grant is not None and (task != self.step.task_id or self.attempt is not None):
+            raise ValueError("a bound receipt belongs to exactly one new attempt")
         attempt = uuid.uuid4().hex
         if not self.sessions.save(task, heartbeat_attempt=attempt, **fields):
             return False
         self.finished()
         profile, route, owner_session = self.owner
-        binding = escalation.Binding(attempt, self.step.harness, task, sid, profile, route, owner_session)
+        fields = {}
+        if self.grant is not None:
+            self.grant.publish(pid)
+            fields = self.grant.binding_fields()
+        binding = escalation.Binding(attempt, self.step.harness, task, sid, profile, route, owner_session, **fields)
         try:
             escalation.started(self.store, binding, time.time())
             self.attempt = attempt
         except (OSError, sqlite3.Error):
+            if self.grant is not None:
+                raise  # no first stdin without a durable, fenced receipt
             LOG.warning("heartbeat could not persist harness start receipt")
         return True
 

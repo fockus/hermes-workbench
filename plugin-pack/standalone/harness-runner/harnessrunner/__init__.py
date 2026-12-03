@@ -9,8 +9,12 @@ import inspect
 import logging
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .api import HarnessRunner, StepResult, StepSpec
+
+if TYPE_CHECKING:
+    from .runner import Runner
 
 __all__ = ["HarnessRunner", "Runner", "StepResult", "StepSpec", "register"]
 logger = logging.getLogger(__name__)
@@ -37,8 +41,15 @@ def register(ctx) -> None:
     except Exception as exc:  # a broken build must not break Hermes start
         logger.warning("harness-runner not loaded: %s: %s", type(exc).__name__, exc)
         return
-    entries = [("register_tool", dict(name=name, toolset=tools.TOOLSET, schema=schema, handler=handler))
+    entries: list[tuple[str, dict]] = [("register_tool", dict(name=name, toolset=tools.TOOLSET, schema=schema, handler=handler))
                for name, schema, handler in tools.TOOLS]
+    try:
+        from .kanban_tool import registration
+
+        if optional := registration(ctx):
+            entries.append(("register_tool", optional))
+    except ImportError:
+        logger.debug("Kanban delegation unavailable on this Hermes host", exc_info=True)
     entries.append(("register_cli_command", dict(name="harness", help=CLI_HELP, setup_fn=tools.setup_cli,
                                                  handler_fn=tools.cli, description=CLI_HELP)))
     try:

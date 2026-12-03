@@ -68,12 +68,12 @@ class Progress:
         self._boards: dict[str, bool] = {}  # task -> it is a task on the kanban board
         self._beats: dict[str, float] = {}  # task -> time of its last heartbeat
 
-    def start(self, step: StepSpec) -> None:
+    def start(self, step: StepSpec, *, board_writes: bool = True) -> None:
         path = stream_path(step.task_id)
         path.parent.mkdir(mode=0o700, exist_ok=True)
         if path.exists() and path.stat().st_size > STREAM_ROTATE:
             os.replace(path, path.with_name("stream.log.1"))
-        self._boards[step.task_id] = _on_board(step.task_id)
+        self._boards[step.task_id] = board_writes and _on_board(step.task_id)
         self._beats.pop(step.task_id, None)
         self._say(step.task_id, "start %s role=%s model=%s effort=%s" % (step.harness, step.role, step.model,
                                                                           step.effort))

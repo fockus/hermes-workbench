@@ -3,6 +3,8 @@
 # pyright: reportMissingImports=false
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +19,7 @@ START = 1_767_268_800
 @unittest.skipUnless(os.environ.get("HERMES_HOST_CONTRACT") == "1", "requires explicit stock Hermes host")
 class HeartbeatSilence(unittest.TestCase):
     def setUp(self):
-        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
         home = scratch / "home"
         home.mkdir()
         self.enterContext(patch.dict(os.environ, {
@@ -73,15 +75,36 @@ class HeartbeatSilence(unittest.TestCase):
         from harnessrunner.store import SessionStore
         from heartbeat import escalation
         from heartbeat.store import Store
+        from hermes_cli.kanban_db_dispatch import _process_fingerprint
 
+        pid = os.getpid()
+        worker = {}
+        if card:
+            # Some cases explicitly reclaim the run; point stock termination at a disposable child.
+            child = self.enterContext(subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read()"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+            pid = child.pid
+            fingerprint = _process_fingerprint(pid)
+            assert fingerprint
+            with self.conn:
+                self.conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                                  (pid, fingerprint, card.id))
+                self.conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                                  (pid, fingerprint, card.current_run_id))
+            worker = {"worker_pid": pid, "worker_fingerprint": fingerprint}
         path = self.tick.state_dir() / "heartbeat.db"
         binding = escalation.Binding(
             attempt="attempt-1", backend=backend, worker="step-1", worker_session="backend-session",
             profile="default", route=route, owner_session="owner-session",
             board=self.board if card else "", task=card.id if card else "",
             run=card.current_run_id if card else None, claim=card.claim_lock if card else "",
+            board_db=str(self.kb.kanban_db_path(board=self.board).resolve()) if card else "",
+            board_identity=(f"{self.kb.kanban_db_path(board=self.board).stat().st_dev}:"
+                            f"{self.kb.kanban_db_path(board=self.board).stat().st_ino}") if card else "",
+            **worker,
         )
-        pid = os.getpid()
         SessionStore().save(binding.worker, heartbeat_attempt=binding.attempt, state="running",
                             session_id=binding.worker_session, harness=binding.backend,
                             pgid=pid, started=process_start(pid))
@@ -124,6 +147,82 @@ class HeartbeatSilence(unittest.TestCase):
 
         self.serve(path, minutes=32, send=lambda **_: self.fail("stale binding woke a route"))
         self.assertEqual(self.run_tick(33), [])
+
+    def test_replaced_worker_in_either_stock_row_never_wakes_owner(self):
+        from heartbeat import escalation
+        from heartbeat.store import Store
+
+        card = self.claim()
+        path, binding = self.owned(card=card)
+        self.assertEqual(self.run_tick(31), [])
+        store = Store(path)
+        item, = escalation.active(store)
+        self.assertTrue(escalation.fresh(store, item, now=START + 31 * 60))
+        for table, key in (("tasks", card.id), ("task_runs", card.current_run_id)):
+            for field, before, wrong in (("worker_pid", binding.worker_pid, 0),
+                                         ("worker_started_at", binding.worker_fingerprint, "replaced")):
+                with self.subTest(table=table, field=field):
+                    with self.conn:
+                        self.conn.execute(f"UPDATE {table} SET {field} = ? WHERE id = ?", (wrong, key))
+                    try:
+                        sent = []
+                        self.serve(path, minutes=32, send=lambda sink=sent, **kw: sink.append(kw) or True)
+                        self.assertEqual(sent, [])
+                    finally:
+                        with self.conn:
+                            self.conn.execute(f"UPDATE {table} SET {field} = ? WHERE id = ?", (before, key))
+
+    def test_worker_replaced_after_wake_admission_never_starts_old_wake(self):
+        from heartbeat import delivery
+
+        path, binding = self.owned(card=self.claim())
+        self.assertEqual(self.run_tick(31), [])
+        sent = []
+        self.serve(path, minutes=31, send=lambda **kw: sent.append(kw["content"]) or True)
+        [text] = sent
+        with self.conn:
+            self.conn.execute("UPDATE task_runs SET worker_started_at = ? WHERE id = ?", ("replaced", binding.run))
+        with patch("time.time", return_value=START + 32 * 60):
+            self.assertFalse(delivery._mark_wake_started((binding.profile, binding.route, binding.owner_session), text))
+
+    def test_expired_task_or_run_claim_and_replaced_run_token_never_wake(self):
+        card = self.claim()
+        path, _ = self.owned(card=card)
+        self.assertEqual(self.run_tick(31), [])
+
+        for table, field, key, wrong in (
+            ("tasks", "claim_expires", card.id, START + 31 * 60),
+            ("task_runs", "claim_expires", card.current_run_id, START + 31 * 60),
+            ("task_runs", "claim_lock", card.current_run_id, "replacement"),
+        ):
+            with self.subTest(table=table, field=field):
+                original = self.conn.execute(f"SELECT {field} FROM {table} WHERE id = ?", (key,)).fetchone()[0]
+                try:
+                    with self.conn:
+                        self.conn.execute(f"UPDATE {table} SET {field} = ? WHERE id = ?", (wrong, key))
+                    sent = []
+                    self.serve(path, minutes=32, send=lambda sink=sent, **kw: sink.append(kw) or True)
+                    self.assertEqual(sent, [], "lost lease woke the owner")
+                finally:
+                    with self.conn:
+                        self.conn.execute(f"UPDATE {table} SET {field} = ? WHERE id = ?", (original, key))
+
+    def test_claim_expires_after_wake_admission_but_before_turn_start(self):
+        from heartbeat import delivery, escalation
+        from heartbeat.store import Store
+
+        card = self.claim(minutes=33)
+        path, binding = self.owned(card=card)
+        self.assertEqual(self.run_tick(31), [])
+        sent = []
+        self.serve(path, minutes=32, send=lambda **kw: sent.append(kw["content"]) or True)
+        [text] = sent
+        with patch("time.time", return_value=START + 33 * 60):
+            self.assertFalse(delivery._mark_wake_started((binding.profile, binding.route, binding.owner_session), text))
+        [item] = escalation.active(Store(path))
+        self.assertEqual(item.phase, "scheduled")
+        self.assertEqual(self.run_tick(33), [])
+        self.assertEqual(escalation.active(Store(path)), [])
 
     def test_card_progress_cancels_pending_wake_for_same_claim(self):
         from heartbeat import escalation

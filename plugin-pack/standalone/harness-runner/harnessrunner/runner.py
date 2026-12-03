@@ -29,6 +29,7 @@ from .adapters import Event, get_adapter
 from .adapters.pi import PiAdapter
 from .api import StepResult, StepSpec
 from .fallback import RESUME_PROMPT
+from .kanban import KanbanGrant
 from .live import STOPPED, Live, final_state
 from .prepare import failed, prepare
 from .process import EXIT_FAILED, EXIT_REFUSED, EXIT_STOPPED, EXIT_TIMEOUT, Hook
@@ -50,6 +51,7 @@ _RUNNERS: weakref.WeakSet = weakref.WeakSet()  # every Runner of this process, f
 
 class _ModeFields(TypedDict, total=False):
     mode: str
+    kanban_bound: bool
 
 
 class _RunTracker(Protocol):
@@ -98,17 +100,26 @@ class Runner:
                     if (run.launch.session_id != session or record.get("heartbeat_attempt") != attempt
                             or record.get("pgid") != run.proc.pid):
                         return False
+                    if active.grant is not None:
+                        active.grant.check_current()
                 return run.write(line, timeout=PI_STATE_TIMEOUT, wait=False)
             finally:
                 active.writing.release()
 
         return adapter.get_state(run.launch, request_id, write)
 
-    def run_step(self, step: StepSpec, *, standalone: bool = False) -> StepResult:
+    def run_step(self, step: StepSpec, *, standalone: bool = False,
+                 _kanban: KanbanGrant | None = None) -> StepResult:
         claim = Claim(step.task_id)
         try:
             loaded = self.sessions.load_for_admission(step.task_id)
             record = loaded or {}
+            if _kanban is not None:
+                if type(_kanban) is not KanbanGrant or standalone or record:
+                    raise ValueError("Kanban launch requires a fresh native step and a private grant")
+                _kanban.begin(step)
+            elif record.get("kanban_bound"):
+                raise ValueError("Kanban-bound step cannot relaunch")
             if standalone:
                 if step.harness != 'pi' or step.session_id is not None:
                     raise ValueError('standalone requires a new Pi step')
@@ -131,29 +142,34 @@ class Runner:
         except BaseException:
             claim.release()
             raise
-        return self._run(step, claim, standalone=standalone)
+        return self._run(step, claim, standalone=standalone, _kanban=_kanban)
 
     def _run(self, step: StepSpec, claim: Claim, until: float | None = None, saved: dict | None = None,
-             standalone: bool = False) -> StepResult:
+             standalone: bool = False, _kanban: KanbanGrant | None = None) -> StepResult:
         """The claimed step to its end; `until` and `saved` are a recorded pause and its route. A reviewer only
         reads, whatever `read_only` says: decided once, before the snapshot, for every launch and fallback."""
         step = replace(step, read_only=True) if step.role == "reviewer" else step
         task, started, generation = step.task_id, self.clock(), uuid.uuid4().hex
         try:
             with self._lock:
-                active = self._active[task] = Live()
+                active = self._active[task] = Live(grant=_kanban)
             mode_fields: _ModeFields = {"mode": "standalone"} if standalone else {}
+            if _kanban is not None:
+                mode_fields = {"kanban_bound": True}
             self.sessions.save(task, state="starting", generation=generation, pgid=None, heartbeat_attempt=None,
                                **mode_fields)
-            self.progress.start(step)
+            if _kanban is None:
+                self.progress.start(step)
+            else:
+                self.progress.start(step, board_writes=False)
             result, snap = None, None
             try:
                 protected = guard.protected_paths(step.mb_path)
                 snap = backstop.before(step.cwd, step.read_only, protected)
                 if until is not None and not self._pause(active, step, until, saved or {}):
                     result = failed(step, "stopped", EXIT_STOPPED)
-                elif standalone:
-                    result, _ = self._attempt(step, active, protected, standalone=True)
+                elif standalone or _kanban is not None:
+                    result, _ = self._attempt(step, active, protected, standalone=standalone)
                 else:
                     avoid = (saved or {}).get("avoid") if saved else (
                         self._executors.get(step.lane) if step.role == "reviewer" else None)
@@ -198,8 +214,9 @@ class Runner:
     def _attempt(self, step: StepSpec, active: Live,
                  protected: tuple[str, ...], standalone: bool = False) -> tuple[StepResult, limits.Failure | None]:
         """One harness run of the step (with its own timeouts and resumes); a failure comes back classified."""
-        ready = prepare(step, self.hooks, protected)
-        single_attempt = is_oauth_only(ready.profile, ready.base["model"])
+        ready = (prepare(step, self.hooks, protected, pinned_model=active.grant.model) if active.grant is not None
+                 else prepare(step, self.hooks, protected))
+        single_attempt = active.grant is not None or is_oauth_only(ready.profile, ready.base["model"])
         if standalone and not single_attempt:
             return failed(step, "standalone requires Pi OAuth-only", EXIT_REFUSED), None
         if single_attempt and step.session_id:
@@ -212,7 +229,10 @@ class Runner:
                 step.task_id, unless=STOPPED, single_attempt=True, spec=spec_record(step)):
             return failed(step, "stopped", EXIT_STOPPED), None
         active.adapter = get_adapter(step.harness)
-        tracker = None if standalone else _heartbeat_tracker(self.sessions, step)
+        tracker = None if standalone else (_heartbeat_tracker(self.sessions, step) if active.grant is None
+                                            else _heartbeat_tracker(self.sessions, step, grant=active.grant))
+        if active.grant is not None and getattr(tracker, "grant", None) is not active.grant:
+            raise ValueError("Kanban launch requires its durable receipt tracker")
         try:
             def observed(task, event, pinned):
                 if tracker is not None:
@@ -291,6 +311,8 @@ class Runner:
         claim = Claim(task_id)  # refused while a live owner runs the step, here or in another process
         try:
             record = self.sessions.load_for_admission(task_id)
+            if record and record.get("kanban_bound"):
+                raise ValueError("Kanban-bound step cannot resume")
             if record and record.get("mode") == "standalone":
                 raise ValueError("standalone step cannot resume")
             if not record or not record.get("spec"):
@@ -312,7 +334,8 @@ class Runner:
                          saved=record.get("route") if paused else None)
 
 
-def _heartbeat_tracker(sessions: SessionStore, step: StepSpec) -> _RunTracker | None:
+def _heartbeat_tracker(sessions: SessionStore, step: StepSpec,
+                       grant: KanbanGrant | None = None) -> _RunTracker | None:
     try:
         from hermes_cli.plugins import get_plugin_manager
 
@@ -321,7 +344,10 @@ def _heartbeat_tracker(sessions: SessionStore, step: StepSpec) -> _RunTracker | 
             manifest = entry.manifest
             if entry.enabled and manifest.name == "heartbeat" and manifest.source in ("user", "bundled"):
                 track = getattr(entry.module, "track_harness", None)
-                return cast(_RunTracker | None, track(manager, sessions, step)) if callable(track) else None
+                if not callable(track):
+                    return None
+                return cast(_RunTracker | None, track(manager, sessions, step) if grant is None
+                            else track(manager, sessions, step, grant=grant))
     except Exception:
         logger.debug("heartbeat integration unavailable", exc_info=True)
     return None

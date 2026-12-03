@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS tracked_runs (
     attempt TEXT PRIMARY KEY, backend TEXT NOT NULL, worker TEXT NOT NULL, worker_session TEXT NOT NULL,
     profile TEXT NOT NULL, route TEXT NOT NULL, owner_session TEXT NOT NULL,
     board TEXT NOT NULL, task TEXT NOT NULL, run INTEGER, claim TEXT NOT NULL,
+    board_db TEXT NOT NULL DEFAULT '', board_identity TEXT NOT NULL DEFAULT '',
+    worker_pid INTEGER, worker_fingerprint TEXT NOT NULL DEFAULT '',
     last_progress REAL NOT NULL, phase TEXT NOT NULL DEFAULT 'watch', changed REAL NOT NULL,
     incident TEXT, reason TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS tracked_runs_card ON tracked_runs (board, task, run);
@@ -49,6 +51,14 @@ class Store:
             with conn:
                 if not self._ready:
                     conn.executescript(_SCHEMA)
+                    conn.execute("BEGIN IMMEDIATE")
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(tracked_runs)")}
+                    for column in ("board_db", "board_identity", "worker_fingerprint"):
+                        if column not in columns:
+                            conn.execute(f"ALTER TABLE tracked_runs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+                    if "worker_pid" not in columns:
+                        conn.execute("ALTER TABLE tracked_runs ADD COLUMN worker_pid INTEGER")
+                    conn.commit()
                     self._ready = True
                 yield conn
         finally:

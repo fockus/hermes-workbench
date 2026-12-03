@@ -1,5 +1,5 @@
 name: harness-runner
-version: "0.1.1"
-description: "Runs pipeline steps in headless Claude Code, Codex and Pi through one StepSpec/StepResult contract. Phase 1 - NOT approved for live enablement; see the harness-runner hardening gate (backlog I-003, gate G1-G10)."
+version: "0.2.0"
+description: "Runs pipeline steps in headless Claude Code, Codex and Pi; explicit Kanban delegation to Pi or Claude Code is separately opt-in."
 author: fockus
 provides_tools: [harness_list, harness_read, harness_send, harness_stop, harness_resume]

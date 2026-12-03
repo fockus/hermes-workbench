@@ -31,7 +31,7 @@ def consume(store: Store, *, profile: str, now: float, owner_of: Callable[[str],
         if item.phase not in ("worker_pending", "wake_pending") or now - item.changed >= escalation.WINDOW:
             continue
         route = item.binding.route
-        if not escalation.fresh(store, item):
+        if not escalation.fresh(store, item, now=now):
             continue
         if owner_of(route) != item.binding.owner_session:
             escalation.move(store, item, "notify", now, reason="orchestrator route unavailable")
@@ -40,7 +40,7 @@ def consume(store: Store, *, profile: str, now: float, owner_of: Callable[[str],
             continue
         if item.phase == "worker_pending":
             request = escalation.move(store, item, "worker_sending", now)
-            if not request or not escalation.fresh(store, request):
+            if not request or not escalation.fresh(store, request, now=now):
                 continue
             try:
                 accepted = probe_worker(request.binding)
@@ -52,7 +52,7 @@ def consume(store: Store, *, profile: str, now: float, owner_of: Callable[[str],
             if not item or accepted:
                 continue
         wake = escalation.move(store, item, "wake_sending", now)
-        if not wake or not escalation.fresh(store, wake):
+        if not wake or not escalation.fresh(store, wake, now=now):
             continue
         if not _verify_backend(store, wake, now, current):
             continue
@@ -140,12 +140,19 @@ def dispatch(ctx, *, profile_name: str, dry_run: bool, outcome: str, **_):
             current=_backend_matches)
 
 
-def harness_tracker(manager, sessions, step):
+def harness_tracker(manager, sessions, step, *, grant=None):
     from agent.subagent_lifecycle import get_active_subagent_parent
     from gateway.session_context import _bound_session_value
 
     from .messengers import HarnessTracker
 
+    if grant is not None:
+        serving = _serving(manager)
+        profile, route, session = grant.owner
+        if (not serving or serving[1] != profile or _owner_of(manager, serving[0], route) != session
+                or step.task_id != grant.step_id or step.harness != grant.backend):
+            return None
+        return HarnessTracker(sessions, _store(), step, grant.owner, grant=grant)
     parent = get_active_subagent_parent()
     if step.harness not in ("pi", "claude-code") or getattr(parent, "_delegate_depth", 0):
         return None
@@ -244,6 +251,6 @@ def _mark_wake_started(owner, text: str) -> bool:
         if (item.binding.route == route and item.binding.owner_session == session_id
                 and item.phase in ("wake_sending", "scheduled")
                 and now - item.changed < escalation.WINDOW and _status_text(item) == text
-                and _backend_matches(item.binding) is True and escalation.fresh(store, item)):
+                and _backend_matches(item.binding) is True and escalation.fresh(store, item, now=now)):
             return escalation.move(store, item, "started", now) is not None
     return False

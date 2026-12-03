@@ -18,10 +18,10 @@ def _setup(parser) -> None:
     sub.add_parser("status", help="show the cron job, the stock contract probe and the journal size")
 
 
-def track_harness(manager, sessions, step):
+def track_harness(manager, sessions, step, *, grant=None):
     from .delivery import harness_tracker
 
-    return harness_tracker(manager, sessions, step)
+    return harness_tracker(manager, sessions, step) if grant is None else harness_tracker(manager, sessions, step, grant=grant)
 
 
 def register(ctx) -> None:

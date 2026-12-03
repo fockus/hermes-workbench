@@ -46,6 +46,7 @@ IDLE_DEFAULT = 1800  # s of silence that end a step with no idle timeout: no una
 WRITE_TIMEOUT = 30.0  # s one stdin message may take before it is given up (and stdin closed)
 ABORT_WAIT = 1.0  # s for the abort line (`Launch.abort`) and an orderly exit before a stop signals the group
 WRITE_TICK = READ_TICK = 0.1  # s between checks for a cancelled write or a closing reader
+LEASE_TICK = 15.0  # s between fenced lease-only liveness checks; never progress
 STDERR_TAIL = 4096  # bytes of stderr kept (in memory only) for a verdict without a result
 _EOF = object()
 
@@ -72,9 +73,12 @@ class Run:
         self.launch = launch
         self.proc = subprocess.Popen(launch.argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
+        stdin = self.proc.stdin
+        assert stdin is not None  # Popen above always requests PIPE
+        self.stdin = stdin
         self.spawned = time.monotonic()
         self.deadline = self.spawned + hard if hard else None
-        os.set_blocking(self.proc.stdin.fileno(), False)
+        os.set_blocking(self.stdin.fileno(), False)
         self.lines: queue.Queue = queue.Queue()
         self.stopped = self.undelivered = False
         self._err, self._partial, self._err_cut = bytearray(), b"", False
@@ -163,9 +167,9 @@ class Run:
         if not self._write_lock.acquire(blocking=wait):
             return False
         try:
-            if self.proc.stdin.closed or self._cancel.is_set() or self.exited():
+            if self.stdin.closed or self._cancel.is_set() or self.exited():
                 return False
-            fd = self.proc.stdin.fileno()
+            fd = self.stdin.fileno()
             while data:
                 if self._cancel.is_set() or time.monotonic() >= deadline:
                     self._close()
@@ -193,14 +197,15 @@ class Run:
 
     def _close(self) -> None:
         with contextlib.suppress(OSError):
-            self.proc.stdin.close()
+            self.stdin.close()
 
     def stop(self) -> None:
         """SIGTERM the group, give the leader STOP_GRACE to exit, then SIGKILL what is left of the group. Never
         reaps; a second stop waits for the first and then has nothing left to do. A harness with an abort line gets
         it and stdin EOF first and ABORT_WAIT to settle and exit, unless a write is pending (never waited behind)."""
-        abort, self.stopped = self.launch.abort and not self.stopped, True
-        if abort and self.write(self.launch.abort, ABORT_WAIT, wait=False):
+        abort = self.launch.abort if not self.stopped else None
+        self.stopped = True
+        if abort and self.write(abort, ABORT_WAIT, wait=False):
             self._close()
             until = time.monotonic() + ABORT_WAIT
             while time.monotonic() < until and not self.exited():
@@ -249,25 +254,35 @@ class Run:
 
 
 def collect(run: Run, launch: Launch, live: bool, idle: int | None, hard: int | None,
-            on_event: Callable[[Event], None]) -> Outcome:
+            on_event: Callable[[Event], None], *, watch_idle: bool = True,
+            lease: Callable[[], None] | None = None) -> Outcome:
     """Read the run to its end; a stall past `idle` (IDLE_DEFAULT when None) or a run past `hard` seconds stops
     it. The hard deadline is checked before every line, so a harness that never stops printing still ends."""
     idle = IDLE_DEFAULT if idle is None else idle
     out, started = Outcome(session_id=launch.session_id), run.spawned  # the hard clock starts at spawn
     idle_deadline = time.monotonic() + idle
+    lease_deadline = time.monotonic() + LEASE_TICK
     while True:
+        if lease is not None and not run.stopped and time.monotonic() >= lease_deadline:
+            if not run.exited():
+                lease()
+            lease_deadline = time.monotonic() + LEASE_TICK
         if hard and not run.stopped and time.monotonic() >= started + hard:
             out.timed_out = True
             run.stop()
-        waits = [t for t in (idle_deadline - time.monotonic(), hard and started + hard - time.monotonic()) if t is not None]
-        timeout = STOP_GRACE if run.stopped else max(0.0, min(waits))
+        deadlines = ([idle_deadline] if watch_idle else []) + ([started + hard] if hard else [])
+        if lease is not None:
+            deadlines.append(lease_deadline)
+        waits = [deadline - time.monotonic() for deadline in deadlines]
+        timeout = STOP_GRACE if run.stopped else max(0.0, min(waits, default=READ_TICK))
         try:
             line = run.lines.get(timeout=timeout)
         except queue.Empty:
             if run.stopped:  # a stopped group whose stdout is still held open elsewhere
                 break
-            out.timed_out = True
-            run.stop()
+            if (watch_idle and time.monotonic() >= idle_deadline) or (hard and time.monotonic() >= started + hard):
+                out.timed_out = True
+                run.stop()
             continue
         if line is _EOF:
             break
@@ -276,7 +291,7 @@ def collect(run: Run, launch: Launch, live: bool, idle: int | None, hard: int | 
             idle_deadline = time.monotonic() + idle
             continue
         if event.kind == "rpc_state":
-            if not run.stopped and time.monotonic() >= idle_deadline:
+            if watch_idle and not run.stopped and time.monotonic() >= idle_deadline:
                 out.timed_out = True
                 run.stop()
             continue

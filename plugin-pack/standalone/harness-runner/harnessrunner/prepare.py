@@ -24,7 +24,7 @@ from .backstop import STEP_ENV
 from .limits import REFUSED, Failure
 from .observe import mask
 from .process import EXIT_FAILED, EXIT_REFUSED, Extras, Hook
-from .profiles import EffortChoice, Profile, cli_availability, load_profile, resolve_effort, resolve_model
+from .profiles import EffortChoice, Profile, cli_availability, is_oauth_only, load_profile, resolve_effort, resolve_model
 from .store import harness_dir, task_key
 
 logger = logging.getLogger(__name__)
@@ -81,9 +81,11 @@ def step_env(step: StepSpec, extras: Sequence[Extras], workdir: Path) -> dict[st
     return guard.lock_down(env, step.cwd, workdir)  # after the hooks' env, so their GIT_CONFIG_* entries stay and ours win
 
 
-def prepare(step: StepSpec, hooks: Sequence[Hook], protected: tuple[str, ...]) -> Prepared:
+def prepare(step: StepSpec, hooks: Sequence[Hook], protected: tuple[str, ...], *,
+            pinned_model: str | None = None) -> Prepared:
     profile = load_profile(step.harness, step.cwd)
-    model, effort = resolve_model(profile, step.model), resolve_effort(profile, step.effort)
+    model = pinned_model if pinned_model is not None else resolve_model(profile, step.model)
+    effort = resolve_effort(profile, step.effort)
     extras = [hook(step) for hook in hooks]
     workdir = harness_dir("runs") / task_key(step.task_id)
     workdir.mkdir(mode=0o700, exist_ok=True)
@@ -102,6 +104,8 @@ def prepare(step: StepSpec, hooks: Sequence[Hook], protected: tuple[str, ...]) -
     blocked = ("%s not started: this build has no adapter for it" % step.harness if step.harness not in MODULES
                else mb.preflight(step.harness) if cli.enabled
                else "; ".join(cli.warnings) + "; fix: hermes harness doctor") or guard.git_floor(env, step.cwd)
+    if pinned_model is not None and step.harness == "pi" and not is_oauth_only(profile, model):
+        blocked = "Kanban Pi delegation requires an OAuth-only provider"
     login = LoginDecision(False, "none", blocked) if blocked else check_login(profile, model, env, cli.binary)
     base = {"step_file": step.step_file, "harness": step.harness, "model": model or "", "effort": effort.level,
             "auth_method": login.auth_method, "structured": None, "schema_errors": (), "fallback_used": None}

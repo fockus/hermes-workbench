@@ -835,17 +835,17 @@
     {
       "name": "harness-runner",
       "state": "not-enabled",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "license": "owner-authored; no new license granted",
       "channel": "packaged",
       "path": "standalone/harness-runner/harnessrunner",
-      "requirements": "Same code as the standalone Harnessrunner, registered as a Hermes plugin: harness_* tools and `hermes harness doctor`. Subagents reach external harnesses only when it is enabled. Needs separately installed and signed-in CLIs.",
+      "requirements": "Same code as the standalone Harnessrunner. Needs separately installed and signed-in CLIs. Explicit Kanban delegation needs separate profile opt-in and a confirmed gateway turn.",
       "python_dependencies": []
     },
     {
       "name": "heartbeat",
       "state": "enabled",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "license": "owner-authored; no new license granted",
       "channel": "packaged",
       "path": "sources/heartbeat",
@@ -1783,7 +1783,7 @@
     "standalone-runtime": [
       {
         "name": "harness-runner",
-        "version": "0.1.1",
+        "version": "0.2.0",
         "path": "standalone/harness-runner",
         "command": "workbench harnessrunner",
         "requirements": "Pinned Workbench Hermes and Memory Bank, operator supplied Pi Workbench 1.6.1, Node and an isolated Pi account profile.",
@@ -1894,7 +1894,15 @@
       "source_directory": "harnessrunner",
       "tree": "23d86cccb6a6bb255d4128e1ebd2c36eb11a117b",
       "working_tree_edits": [
+        "__init__.py",
+        "kanban.py",
+        "kanban_gateway.py",
+        "kanban_tool.py",
+        "live.py",
+        "observe.py",
         "plugin.yaml",
+        "prepare.py",
+        "process.py",
         "runner.py"
       ],
       "additional_source_blobs": {
@@ -1914,6 +1922,9 @@
         "harnessrunner/guard.py",
         "harnessrunner/guard/pi-guard.ts",
         "harnessrunner/hostgit.py",
+        "harnessrunner/kanban.py",
+        "harnessrunner/kanban_gateway.py",
+        "harnessrunner/kanban_tool.py",
         "harnessrunner/limits.py",
         "harnessrunner/live.py",
         "harnessrunner/mb.py",

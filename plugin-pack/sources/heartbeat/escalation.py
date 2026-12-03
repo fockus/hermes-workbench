@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import questions
 from .store import Store
@@ -27,6 +29,10 @@ class Binding:
     task: str = ""
     run: int | None = None
     claim: str = ""
+    board_db: str = ""
+    board_identity: str = ""
+    worker_pid: int | None = None
+    worker_fingerprint: str = ""
 
     def __post_init__(self):
         required = (self.attempt, self.backend, self.worker, self.worker_session, self.profile,
@@ -53,7 +59,8 @@ def started(store: Store, binding: Binding, now: float) -> None:
     with store.connect() as conn:
         inserted = conn.execute(
             "INSERT OR IGNORE INTO tracked_runs (attempt, backend, worker, worker_session, profile, route, "
-            "owner_session, board, task, run, claim, last_progress, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "owner_session, board, task, run, claim, board_db, board_identity, worker_pid, worker_fingerprint, "
+            "last_progress, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (*dataclasses.astuple(binding), now, now),
         ).rowcount
         if inserted:
@@ -95,8 +102,8 @@ def move(store: Store, item: Incident, phase: str, now: float, *, reason=None, i
     return dataclasses.replace(item, phase=phase, changed=now, reason=why, incident=key, version=item.version + 1)
 
 
-def fresh(store: Store, item: Incident) -> bool:
-    observed = _bound_activity(item.binding)
+def fresh(store: Store, item: Incident, *, now: float | None = None) -> bool:
+    observed = _bound_activity(item.binding, time.time() if now is None else now)
     if observed is None or observed[1] > item.last_progress:
         return False
     with store.connect() as conn:
@@ -104,30 +111,65 @@ def fresh(store: Store, item: Incident) -> bool:
                             (item.binding.attempt, item.version)).fetchone() is not None
 
 
-def _bound_activity(binding: Binding) -> tuple[int, float] | None:
+def _bound_activity(binding: Binding, now: float) -> tuple[int, float] | None:
     if not binding.board:
         return (0, 0.0)
-    return _card_activity(binding.board, binding.task, str(binding.run), binding.claim)
+    if (not binding.board_db or not binding.board_identity or type(binding.worker_pid) is not int
+            or binding.worker_pid <= 0 or not binding.worker_fingerprint):
+        return None  # legacy board receipts lack a full process and database identity
+    return _card_activity(binding.board, binding.task, str(binding.run), binding.claim, binding=binding, now=now)
 
 
-def _card_activity(board: str, task: str, run: str, claim: str) -> tuple[int, float] | None:
+def _card_activity(board: str, task: str, run: str, claim: str, *, binding: Binding | None = None,
+                   now: float | None = None) -> tuple[int, float] | None:
     from hermes_cli import kanban_db as kb  # pyright: ignore[reportMissingImports]  # supplied by Hermes
 
     from .tick import _open_board
 
+    database, identity = (binding.board_db, binding.board_identity) if binding else ("", "")
+
+    def matches() -> bool:
+        try:
+            path = kb.kanban_db_path(board=board).resolve(strict=True)
+            stat = path.stat()
+            return str(path) == database and f"{stat.st_dev}:{stat.st_ino}" == identity
+        except OSError:
+            return False
+
+    if database and not matches():
+        return None
     with _open_board(board) as conn:
-        if conn is None:
+        if conn is None or (database and not matches()):
             return None
-        card = kb.get_task(conn, task)
-        if (not card or card.status != "running" or str(card.current_run_id or "") != run
-                or (card.claim_lock or "") != claim):
+        if database and Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() != Path(database):
             return None
+        if binding is not None:
+            if now is None or not _live_claim(conn, binding, now):
+                return None
+        else:
+            card = kb.get_task(conn, task)
+            if (not card or card.status != "running" or str(card.current_run_id or "") != run
+                    or (card.claim_lock or "") != claim):
+                return None
         return _last_activity(kb.list_events(conn, task))
+
+
+def _live_claim(conn: sqlite3.Connection, binding: Binding, now: float) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM tasks t JOIN task_runs r ON r.id = t.current_run_id AND r.task_id = t.id "
+        "WHERE t.id = ? AND r.id = ? AND t.claim_lock = ? AND r.claim_lock = t.claim_lock "
+        "AND t.status = 'running' AND r.status = 'running' AND r.profile = t.assignee "
+        "AND typeof(t.claim_expires) = 'integer' AND t.claim_expires > ? "
+        "AND typeof(r.claim_expires) = 'integer' AND r.claim_expires > ? "
+        "AND t.worker_pid = ? AND r.worker_pid = t.worker_pid "
+        "AND t.worker_started_at = ? AND r.worker_started_at = t.worker_started_at",
+        (binding.task, binding.run, binding.claim, now, now, binding.worker_pid, binding.worker_fingerprint),
+    ).fetchone() is not None
 
 
 def advance(tick):
     for item in active(tick.store):
-        observed = _bound_activity(item.binding)
+        observed = _bound_activity(item.binding, tick.now)
         if observed is None:
             move(tick.store, item, "resolved", tick.now)
         elif observed[1] > item.last_progress:
@@ -170,7 +212,7 @@ def notifications(tick):
         force=True) for board, task, run, claim, event in rows
         if (observed := _card_activity(board, task, run, claim)) is not None and observed[0] == event]
     for item in active(tick.store):
-        if item.phase != "notify" or not fresh(tick.store, item):
+        if item.phase != "notify" or not fresh(tick.store, item, now=tick.now):
             continue
         label = f"{item.binding.board}/{item.binding.task}" if item.binding.board else item.binding.worker
         line = tick.ctx.redact_text(f"[heartbeat] no progress on {label}: {item.reason}; check the run", force=True)
