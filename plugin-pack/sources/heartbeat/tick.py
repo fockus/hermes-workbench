@@ -14,14 +14,18 @@ Ports (injected, so the policy and question tracks plug in without touching the 
 Board state is read through stock ``hermes_cli.kanban_db``; nothing here imports a model client.
 """
 
+# Hermes supplies its host modules at runtime, outside the Workbench project.
+# pyright: reportMissingImports=false
+
 from __future__ import annotations
 
 import contextlib
 import fcntl
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import act as executor
 from . import escalation, policy, probe, questions
@@ -118,6 +122,14 @@ def _pass(ctx, ports: Ports, state: Path) -> list[str]:
     escalation.advance(tick)
     lines.extend(ports.deliver(tick))
     lines.extend(escalation.notifications(tick))
+    from .obligation_store import Ledger
+    from .obligation_wake import notices
+
+    obligations = Ledger(tick.store.path)
+    obligations.mark_due(tick.now)
+    if obligations.notices(tick.now) and not questions.quiet(tick, tick.now):
+        lines.extend(f"Обязательство {item.id}: требуется ручная проверка; автоматических попыток больше нет."
+                     for item in notices(obligations, tick.now))
     return lines
 
 

@@ -33,8 +33,28 @@ def register(ctx) -> None:
     def child_event(kind, **kwargs):
         from .delivery import child_event
 
+        if kind == "finish" and isinstance(kwargs.get("assistant_response"), str):
+            from .obligations import capture
+
+            capture(ctx, kwargs.get("session_id", ""), kwargs["assistant_response"])
         return child_event(ctx, kind, **kwargs)
 
+    def stopped(**kwargs):
+        from .obligation_wake import stopped as cancel_obligations
+
+        cancel_obligations(ctx, **kwargs)
+
+    def command_started(*, surface, command, **kwargs):
+        if surface == "gateway" and command == "stop":
+            stopped(invalidation_reason="stop_command", **kwargs)
+
+    from .obligations import NAME, SCHEMA, scope, tool
+
+    if getattr(ctx, "_manager", None) is not None:
+        if scope(ctx) is not None:
+            ctx.register_tool(NAME, "heartbeat", SCHEMA, partial(tool, ctx))
+        ctx.register_hook("agent_loop_stopped", stopped)
+        ctx.register_hook("pre_command", command_started)
     ctx.register_hook("on_kanban_dispatch_tick", dispatch)
     for hook, kind in (("pre_llm_call", "start"), ("post_tool_call", "progress"), ("post_llm_call", "finish")):
         ctx.register_hook(hook, partial(child_event, kind))

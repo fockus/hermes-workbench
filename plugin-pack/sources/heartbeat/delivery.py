@@ -138,6 +138,9 @@ def dispatch(ctx, *, profile_name: str, dry_run: bool, outcome: str, **_):
     consume(_store(), profile=profile_name, now=time.time(), owner_of=lambda route: _owner_of(manager, serving[0], route),
             pending=has_blocking_approval, inject=ctx.inject_message, probe_worker=probe_worker,
             current=_backend_matches)
+    from .obligation_wake import gateway_dispatch
+
+    gateway_dispatch(ctx, serving[0], profile_name, time.time())
 
 
 def harness_tracker(manager, sessions, step, *, grant=None):
@@ -201,7 +204,7 @@ def _backend_matches(binding: Binding) -> bool | None:
                     and _child_attempt(owner, binding.worker, session_id, turn_id) == binding.attempt)
 
 
-def child_event(ctx, kind: str, *, session_id: str = "", turn_id: str = "", **_):
+def child_event(ctx, kind: str, *, session_id: str = "", turn_id: str = "", **data):
     if not turn_id:
         from agent.subagent_lifecycle import get_active_subagent_parent
 
@@ -214,7 +217,13 @@ def child_event(ctx, kind: str, *, session_id: str = "", turn_id: str = "", **_)
             escalation.evidence(_store(), binding.attempt, time.time(), finished=kind == "finish")
         return None
     if kind == "start":
-        return _observe_wake(ctx, session_id)
+        from .obligation_wake import observe
+
+        return _observe_wake(ctx, session_id) or observe(ctx, session_id, time.time())
+    if kind == "progress":
+        from .obligations import capture_progress
+
+        capture_progress(ctx, session_id, now=time.time(), **data)
     return None
 
 

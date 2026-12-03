@@ -845,11 +845,11 @@
     {
       "name": "heartbeat",
       "state": "enabled",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "license": "owner-authored; no new license granted",
       "channel": "packaged",
       "path": "sources/heartbeat",
-      "requirements": "Local Kanban. Scheduling and gateway injection are separate opt-ins; no cron job or destination is copied.",
+      "requirements": "Local Kanban. Scheduling, gateway injection, obligation follow-ups, and reviewer data sharing are separate opt-ins; no cron job or destination is copied.",
       "python_dependencies": []
     },
     {
@@ -1839,6 +1839,11 @@
         "detect.py",
         "escalation.py",
         "messengers.py",
+        "obligation_evidence.py",
+        "obligation_review.py",
+        "obligation_store.py",
+        "obligation_wake.py",
+        "obligations.py",
         "plugin.yaml",
         "store.py",
         "tick.py"

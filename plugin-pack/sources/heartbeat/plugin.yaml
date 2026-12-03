@@ -1,4 +1,4 @@
 name: heartbeat
-version: "0.3.0"
-description: "Kanban heartbeat: a no-model cron tick that finds stuck tasks on every board (hermes heartbeat tick|install|status)."
+version: "0.4.0"
+description: "Model-free heartbeat cron for Kanban, with opt-in gateway follow-ups for unfinished obligations."
 author: fockus
