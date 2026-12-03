@@ -1,0 +1,9 @@
+{"type":"session","version":3,"id":"6f1e2c3a-0000-4000-8000-00000000pi01","timestamp":"2026-11-20T10:00:00.000Z","cwd":"/tmp/run"}
+{"id":"p1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}
+{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"You have exceeded your usage limit. Your limit will reset at 2026-11-21T15:00:00Z."}}
+{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"You have exceeded your usage limit. Your limit will reset at 2026-11-21T15:00:00Z."},"toolResults":[]}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}

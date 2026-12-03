@@ -13,6 +13,8 @@ embedder=None, reranker=None, missing=())`` returns it; the caller runs ``serve_
 * ``POST /v1/index/turn`` ``{profile, session_id, project_id, messages:[{role, text, ts}]}`` -> ``202 {queued:n}``
   (n: user/assistant messages with text); ``POST /v1/index/session-end`` and ``/v1/index/compaction``
   ``{profile, session_id, summary}`` -> ``202 {queued:1}``. Writes run on the engine's job thread.
+* ``POST /v1/changes`` ``{profile, marks:{ref: mark}, settled_before, limit}`` -> ``200 {sources:[{kind, ref, label,
+  project_id, origin, mark, updated_at, messages:[{role, text, ts}]}], more, sessions}``: redacted new texts (changes.py).
 * ``DELETE /v1/sessions/{id}?profile=`` -> ``200 {removed:n}``.
 * ``GET /v1/status`` -> ``{model, loaded, missing, indexes:[{profile, chunks, sources, last_indexed,
   last_error, outdated}], rebuild:{state, index, progress}, eval:{<model>: {top5, p95_ms, peak_mb}}, last_error}``.
@@ -55,6 +57,7 @@ log = logging.getLogger(__name__)
 PORT = 8765
 PACKAGES = ("numpy", "onnxruntime", "tokenizers")
 MAX_BODY = 1 << 20
+MAX_CHANGES = 2_000_000  # characters of text one /v1/changes answer may carry
 DRAIN_LIMIT = 8 << 20  # a larger refused body is not read: the connection is just closed
 PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 SUMMARIES = {"/v1/index/session-end": "session_summary", "/v1/index/compaction": "compaction"}
@@ -142,6 +145,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"removed": engine.delete_session(profile, session_id)})
             if method == "POST" and parts.path == "/v1/search":
                 return self._send(200, self._search(engine, self._body()))
+            if method == "POST" and parts.path == "/v1/changes":
+                return self._send(200, self._changes(engine, self._body()))
             if method == "POST" and (parts.path == "/v1/index/turn" or parts.path in SUMMARIES):
                 return self._send(202, self._index(engine, parts.path, self._body()))
             return self._send(404, {"error": "no such endpoint: %s %s" % (method, parts.path)})
@@ -180,6 +185,17 @@ class _Handler(BaseHTTPRequestHandler):
                 raise Refused(400, str(exc)) from None
         result = engine.search(profile, scope, query, k, all_scopes, source=source, since=since)
         return {"hits": [_hit(h) for h in result.hits], "model": result.model, "degraded": result.degraded}
+
+    def _changes(self, engine: "Engine", body: dict) -> dict:
+        from hermes_recall.changes import changes
+
+        marks, settled, limit = body.get("marks", {}), body.get("settled_before"), body.get("limit", MAX_CHANGES)
+        _need(isinstance(marks, dict) and all(isinstance(mark, str) for mark in marks.values()),
+              "marks must map refs to strings")
+        _need(isinstance(settled, (int, float)) and not isinstance(settled, bool), "settled_before must be a time")
+        _need(isinstance(limit, int) and not isinstance(limit, bool) and 0 < limit <= MAX_CHANGES,
+              "limit must be 1..%d" % MAX_CHANGES)
+        return changes(engine.indexer, self._profile(body.get("profile")), marks, settled, limit)
 
     def _index(self, engine: "Engine", path: str, body: dict) -> dict:
         profile, session_id = self._profile(body.get("profile")), self._session(body.get("session_id"))
@@ -270,7 +286,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     embedder, missing = open_embedder(args.model)
     for reason in missing:
         log.warning("recall: BM25 only: %s", reason)
-    server = create_server(home, port=args.port, embedder=embedder, missing=missing)
+    from hermes_recall import reranker
+
+    second_look = reranker.load()
+    if second_look is None:
+        log.info("recall: no reranker model; `python -m hermes_recall.reranker fetch` installs it")
+    server = create_server(home, port=args.port, embedder=embedder, reranker=second_look, missing=missing)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log.info("recall: serving on 127.0.0.1:%d", server.server_address[1])
     try:

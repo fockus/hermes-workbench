@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from hermes_recall import index_version, sources
 from hermes_recall.index_version import IndexOutdated
-from hermes_recall.indexer_reconcile import SESSION_KINDS, Report, catch_up, day, message_chunks, reconcile
+from hermes_recall.indexer_reconcile import SESSION_KINDS, Report, catch_up, day, message_chunks, reconcile, turn_chunks
 from hermes_recall.indexer_secrets import SecretsUnavailable, clear_incomplete, incomplete_on_failure, owner_scope
 from hermes_recall.store import Index, Source, index_path
 
@@ -41,7 +41,7 @@ __all__ = ["BATCH", "IndexOutdated", "Indexer", "Report", "SESSION_KINDS", "SUMM
            "day", "message_chunks"]
 
 SUMMARY_KINDS = ("session_summary", "compaction")
-BATCH = 16  # texts per embed call: bounds the padded ONNX batch
+BATCH = 1  # texts per embed call: on CPU a larger batch is no faster per text (1.1 s each) and only pads
 
 
 def _turn(m: Mapping[str, Any] | Sequence[Any], now: float) -> tuple[str, str, float]:
@@ -121,7 +121,7 @@ class Indexer:
         scope = sources.scope_label(project_id)
         index = self.index(profile)
         with incomplete_on_failure(index, session_id), owner_scope(self, profile):
-            chunks = message_chunks("session", session_id, scope, [(text, ts) for _, text, ts in turns])
+            chunks = turn_chunks(scope, turns)
         source = Source("session", session_id, scope, project_id, sources.machine(), "", max(t[2] for t in turns))
         index.put_source(source, chunks, append=True).result()
         return len(turns)
@@ -140,7 +140,7 @@ class Indexer:
             scope = sources.scope_label(project_id)
         now = self.clock()
         with incomplete_on_failure(index, session_id), owner_scope(self, profile):
-            chunks = message_chunks(kind, session_id, scope, [(text, now)])
+            chunks = message_chunks(kind, scope, [(text, now)])
         source = Source(kind, session_id, scope, project_id, sources.machine(), "", now)
         return len(index.put_source(source, chunks, append=kind == "compaction").result())
 

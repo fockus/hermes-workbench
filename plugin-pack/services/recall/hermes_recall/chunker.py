@@ -1,10 +1,13 @@
 """Markdown-aware chunker of hermes-recall (spec Task 2; REQ-001, REQ-011, REQ-025).
 
 A document becomes chunks of at most ``max_tokens`` (400) tokens, header included, so a chunk fits
-FRIDA's 512-token window. An ATX heading outside a code fence starts a new chunk; a chunk split for
+FRIDA's 512-token window. An ATX heading outside a code fence starts a new chunk, unless the chunk so far
+has less than ``MIN_SECTION`` tokens under its headings; a chunk split for
 size opens the next one with the tail of its lines, about ``overlap`` (20 %) of the budget. A line too
 long for one chunk is cut into word pieces. Every chunk carries the header
-``[{source} · {ref} · {date} · {scope}]``. A document is capped at ``cap`` (2000) chunks, and binary
+``[{source} · {ref} · {date} · {scope}]``, and its text opens with the line ``[title › section › subsection]``
+when there is something above it: the headings it stands under (and ``title`` for a chunk that is not the
+document's first), so a passage found alone still says what it is about. A document is capped at ``cap`` (2000) chunks, and binary
 input is skipped; both decisions come back as ``ChunkResult.note`` for the store to record.
 
 Tokens are counted by a deterministic estimator, not a model tokenizer (no model files are installed;
@@ -22,9 +25,13 @@ from dataclasses import dataclass
 MAX_TOKENS = 400
 OVERLAP = 0.2
 CAP = 2000
+MIN_SECTION = 80  # a section whose body is shorter goes on into the next one
+TITLE_CHARS = 300  # of a heading, in the path its passages carry
+CRUMB_TOKENS = 60  # the ``[title › section]`` line at most
 _TOKEN = re.compile(r"\w+|[^\w\s]")
 _PIECE = re.compile(r"\s*(?:\w+|[^\w\s])")  # one estimator token with the whitespace before it
-_HEADING = re.compile(r"^#{1,6}(\s|$)")
+_HEADING = re.compile(r"^(#{1,6})(?:\s|$)")
+_ANY_HEADING = re.compile(r"^#{1,6}(\s|$)", re.MULTILINE)
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
 
@@ -48,6 +55,7 @@ class _Unit:
     text: str
     tokens: int
     heading: bool
+    path: tuple[str, ...] = ()  # the headings above this line, outermost first
 
 
 def header(source: str, ref: str, date: str, scope: str) -> str:
@@ -72,7 +80,30 @@ def is_binary(data: bytes) -> bool:
     return False
 
 
-def chunk_document(data: bytes | str, *, source: str, ref: str, date: str, scope: str,
+def _crumb(title: str, path: tuple[str, ...]) -> str:
+    """``[title › section › subsection]``, or '' when nothing stands above; over ``CRUMB_TOKENS`` the outer
+    parts go first and a single long one is cut."""
+    parts = [" ".join(part.split()) for part in (title, *path) if part.strip()]
+    while len(parts) > 1 and estimate_tokens("[%s]" % " › ".join(parts)) > CRUMB_TOKENS:
+        parts.pop(0)
+    if parts and estimate_tokens("[%s]" % parts[0]) > CRUMB_TOKENS:
+        parts = [_cut(parts[0], CRUMB_TOKENS - 3)]
+    return "[%s]\n" % " › ".join(parts) if parts else ""
+
+
+def _cut(text: str, limit: int) -> str:
+    """The first words of ``text`` worth at most ``limit`` tokens."""
+    out, size = [], 0
+    for piece in _pieces(text, limit):
+        size += estimate_tokens(piece)
+        if size > limit:
+            break
+        out.append(piece)
+    return "".join(out) + "…"
+
+
+def chunk_document(data: bytes | str, *, source: str, ref: str, date: str, scope: str, title: str = "",
+                   min_section: int = MIN_SECTION,
                    max_tokens: int = MAX_TOKENS, overlap: float = OVERLAP, cap: int = CAP) -> ChunkResult:
     """Chunks of ``data`` (bytes are decoded as UTF-8; binary input yields no chunks and a note)."""
     if isinstance(data, bytes):
@@ -85,8 +116,10 @@ def chunk_document(data: bytes | str, *, source: str, ref: str, date: str, scope
     budget = max_tokens - estimate_tokens(head)
     if budget < 1:
         return ChunkResult([], "skipped: header leaves no room for the body within %d tokens" % max_tokens)
+    if title or _ANY_HEADING.search(data):
+        budget = max(1, budget - CRUMB_TOKENS)
     tail_budget = max(1, int(budget * overlap))
-    groups = _pack(_units(data, tail_budget, budget), budget, tail_budget)
+    groups = _pack(_units(data, tail_budget, budget), budget, tail_budget, title, min_section)
     chunks = [Chunk(n, lines, head, text) for n, (lines, text) in enumerate(groups[:cap])]
     note = None
     if len(groups) > cap:
@@ -98,13 +131,20 @@ def _units(text: str, piece: int, budget: int) -> list[_Unit]:
     """One unit per line; a line over ``budget`` tokens is cut into slices of about ``piece`` tokens."""
     units: list[_Unit] = []
     fenced = False
+    above: list[tuple[int, str]] = []  # (level, title) of the headings the current line stands under
     for number, line in enumerate(text.splitlines(), 1):
         if _FENCE.match(line):
             fenced = not fenced
-        heading = not fenced and bool(_HEADING.match(line))
+        found = None if fenced else _HEADING.match(line)
+        heading = found is not None
+        if found:
+            above = [h for h in above if h[0] < len(found[1])]
+        path = tuple(title for _, title in above)
+        if found:
+            above.append((len(found[1]), line[found.end():][:TITLE_CHARS].rstrip("# \t").strip()))
         tokens = estimate_tokens(line)
         if tokens <= budget:
-            units.append(_Unit(number, line, tokens, heading))
+            units.append(_Unit(number, line, tokens, heading, path))
             continue
         words: list[str] = []
         size = 0
@@ -112,12 +152,12 @@ def _units(text: str, piece: int, budget: int) -> list[_Unit]:
         for word in _pieces(line, piece):
             cost = estimate_tokens(word)
             if words and size + cost > piece:
-                units.append(_Unit(number, "".join(words), size, first))
+                units.append(_Unit(number, "".join(words), size, first, path))
                 words, size, first = [], 0, False
             words.append(word)
             size += cost
         if words:
-            units.append(_Unit(number, "".join(words), size, first))
+            units.append(_Unit(number, "".join(words), size, first, path))
     return units
 
 
@@ -137,18 +177,20 @@ def _pieces(line: str, piece: int) -> list[str]:
     return out
 
 
-def _pack(units: list[_Unit], budget: int, tail_budget: int) -> list[tuple[str, str]]:
+def _pack(units: list[_Unit], budget: int, tail_budget: int, title: str = "",
+          min_section: int = MIN_SECTION) -> list[tuple[str, str]]:
     groups: list[tuple[str, str]] = []
     current: list[_Unit] = []
     size = 0
     for unit in units:
-        if current and (unit.heading or size + unit.tokens > budget):
-            _emit(current, groups)
+        section = unit.heading and sum(u.tokens for u in current if not u.heading) >= max(1, min_section)
+        if current and (section or size + unit.tokens > budget):
+            _emit(current, groups, title)
             current = [] if unit.heading else _tail(current, tail_budget, budget - unit.tokens)
             size = sum(u.tokens for u in current)
         current.append(unit)
         size += unit.tokens
-    _emit(current, groups)
+    _emit(current, groups, title)
     return groups
 
 
@@ -174,13 +216,13 @@ def _tail(units: list[_Unit], target: int, room: int) -> list[_Unit]:
             suffix.insert(0, part)
             size += cost
         if suffix:
-            return [_Unit(last.line, "".join(suffix).lstrip(), size, False)]
+            return [_Unit(last.line, "".join(suffix).lstrip(), size, False, last.path)]
     while taken and not taken[0].text.strip():
         taken.pop(0)
     return taken
 
 
-def _emit(units: list[_Unit], groups: list[tuple[str, str]]) -> None:
+def _emit(units: list[_Unit], groups: list[tuple[str, str]], title: str) -> None:
     body = [u for u in units if u.text.strip()]
     if not body:
         return
@@ -193,4 +235,5 @@ def _emit(units: list[_Unit], groups: list[tuple[str, str]]) -> None:
         else:
             parts.append(unit.text)
         previous = unit.line
-    groups.append(("%d-%d" % (body[0].line, body[-1].line), "\n".join(parts)))
+    crumb = _crumb(title if groups else "", body[0].path)  # the first chunk opens the document and needs no title
+    groups.append(("%d-%d" % (body[0].line, body[-1].line), crumb + "\n".join(parts)))

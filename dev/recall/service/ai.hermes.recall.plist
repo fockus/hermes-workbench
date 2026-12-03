@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- hermes-recall launch agent template: install.sh fills the @NAME@ placeholders with plistlib
+     (render_plist.py) and installs it as ~/Library/LaunchAgents/ai.hermes.recall.plist. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ai.hermes.recall</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>@REPO@/scripts/hermes-python.sh</string>
+		<string>-m</string>
+		<string>hermes_recall.server</string>
+		<string>--port</string>
+		<string>@PORT@</string>
+		<string>--model</string>
+		<string>@MODEL@</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HERMES_PYTHON_EXTRA_PATH</key>
+		<string>@REPO@/recall</string>
+		<key>HERMES_PYTHON</key>
+		<string>@HERMES_PYTHON@</string>
+		<key>HERMES_HOME</key>
+		<string>@HERMES_HOME@</string>
+		<key>PATH</key>
+		<string>@PATH@</string>
+	</dict>
+	<!-- a search waits for this process; launchd throttles the default type: 3.1 s against 0.9 s under load -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>Nice</key>
+	<integer>5</integer>
+	<key>KeepAlive</key>
+	<true/>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>@HERMES_HOME@/recall/logs/recall.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>@HERMES_HOME@/recall/logs/recall.err.log</string>
+</dict>
+</plist>

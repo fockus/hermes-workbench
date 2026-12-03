@@ -12,12 +12,34 @@ from .registry import AgentDef
 WRITE_TOOLS = frozenset({"write_file", "patch"})  # Bash without Write/Edit is a read-only checker (AGR-026)
 
 
+def runner_module() -> Any | None:
+    """The active harness-runner plugin module, or the source checkout's bare harnessrunner."""
+    if __package__.startswith("hermes_plugins."):
+        try:
+            from hermes_cli.plugins import get_plugin_manager
+        except ImportError:
+            return None
+        for entry in get_plugin_manager()._plugins.values():
+            manifest = getattr(entry, "manifest", None)
+            if (getattr(entry, "enabled", False)
+                    and getattr(manifest, "name", None) == "harness-runner"
+                    and getattr(manifest, "source", None) in ("user", "bundled")):
+                module = getattr(entry, "module", None)
+                if module is not None:
+                    return module
+        return None
+    try:
+        return importlib.import_module("harnessrunner")
+    except ImportError:
+        return None
+
+
 def step_fields(run: dict, agent: AgentDef, harness: str, model: str, schema: dict | None,
-                workspace: str) -> dict[str, Any]:
+                workspace: str, module: Any = None) -> dict[str, Any]:
     """A run's StepSpec fields: no write tools runs read-only; a non-skill definition's body leads the prompt."""
     from hermes_constants import get_hermes_home
 
-    cwd, skill = Path(workspace), _skill_agent(agent)
+    cwd, skill = Path(workspace), _skill_agent(agent, module)
     writes = (WRITE_TOOLS if agent.tools is None else agent.tools & WRITE_TOOLS) - agent.disallowed
     prompt = run["prompt"] if skill or not agent.body.strip() else "%s\n\n%s" % (agent.body.strip("\n"),
                                                                                 run["prompt"])
@@ -32,18 +54,21 @@ def step_fields(run: dict, agent: AgentDef, harness: str, model: str, schema: di
 def runner_class(module: Any = None) -> type | None:
     """harness-runner's runner: its ``Runner`` facade, else a concrete ``HarnessRunner``; None when not importable."""
     if module is None:
-        try:
-            module = importlib.import_module("harnessrunner")
-        except ImportError:
+        module = runner_module()
+        if module is None:
             return None
-    found = getattr(module, "Runner", None) or getattr(module, "HarnessRunner", None)
+    try:
+        found = getattr(module, "Runner", None) or getattr(module, "HarnessRunner", None)
+    except ImportError:
+        return None
     return found if isinstance(found, type) and not getattr(found, "_is_protocol", False) else None
 
 
-def _skill_agent(agent: AgentDef) -> bool:
+def _skill_agent(agent: AgentDef, module: Any = None) -> bool:
     """Whether the definition is the Memory Bank skill's own (the only agents harness-runner renders)."""
+    name = getattr(module, "__name__", "harnessrunner")
     try:
-        from harnessrunner.mb import skill_source
+        skill_source = importlib.import_module("%s.mb" % name).skill_source
     except ImportError:
         return False
     return agent.source.resolve().is_relative_to((skill_source() / "agents").resolve())

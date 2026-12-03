@@ -30,14 +30,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
 from hermes_recall import sources
-from hermes_recall.chunker import Chunk, chunk_document, is_binary
+from hermes_recall.chunker import TITLE_CHARS, Chunk, ChunkResult, chunk_document, is_binary
 from hermes_recall.indexer_secrets import INCOMPLETE, SecretsUnavailable, clear_incomplete, owner_scope
 from hermes_recall.store import Source
 
 if TYPE_CHECKING:
     from hermes_recall.indexer import Indexer
 
-FILE_KINDS = ("memory_bank", "wiki")
+FILE_KINDS = ("memory_bank", "wiki", "description")
 SESSION_KINDS = ("session", "session_summary", "compaction")
 
 
@@ -70,13 +70,45 @@ def _redact(text: str) -> str:
     return redact_sensitive_text(text, force=True, file_read=True, secret_file=True, redact_url_credentials=True)
 
 
-def message_chunks(kind: str, ref: str, scope: str, items: Iterable[tuple[str, float]]) -> list[Chunk]:
+def message_chunks(kind: str, scope: str, items: Iterable[tuple[str, float]]) -> list[Chunk]:
     """Chunks of each ``(text, ts)`` under a header with that message's date, numbered in order."""
+    return _chunks(kind, scope, ((_redact(text), ts, "") for text, ts in items))
+
+
+def turn_chunks(scope: str, messages: Iterable[tuple[str, str, float]]) -> list[Chunk]:
+    """Chunks of ``(role, text, ts)`` messages, one document per user message with the replies to it: a reply
+    such as "yes, the second one" says nothing alone. A later chunk of a long reply is titled with the question."""
+    turns: list[list[tuple[str, str, float]]] = []
+    for role, text, ts in messages:
+        if role == "user" or not turns:
+            turns.append([])
+        turns[-1].append((role, _redact(text), ts))
+    return _chunks("session", scope, (
+        ("\n\n".join("%s:\n%s" % (role.capitalize(), text) for role, text, _ in turn), turn[0][2],
+         turn[0][1][:TITLE_CHARS] if turn[0][0] == "user" else "") for turn in turns))
+
+
+def _chunks(kind: str, scope: str, docs: Iterable[tuple[str, float, str]]) -> list[Chunk]:
     out: list[Chunk] = []
-    for text, ts in items:
-        for chunk in chunk_document(_redact(text), source=kind, ref=ref, date=day(ts), scope=scope).chunks:
+    for text, ts, title in docs:  # the header names no session id: it is noise to both channels
+        for chunk in chunk_document(text, source=kind, ref="chat", date=day(ts), scope=scope, title=title).chunks:
             out.append(replace(chunk, ordinal=len(out)))
     return out
+
+
+def document_chunks(doc: sources.Doc, data: bytes | str, mtime: float) -> ChunkResult:
+    sections = {"min_section": 0} if doc.kind == "description" else {}  # one vector per described topic
+    if isinstance(data, str) and doc.kind != "memory_bank":
+        data = sources.front_matter(data)[1]
+    return chunk_document(data, source=doc.kind, ref=label(doc.ref), date=day(mtime), scope=doc.scope, **sections)
+
+
+def label(ref: str) -> str:
+    """A document's path inside its bank or wiki: the folders above it are the same words in every chunk."""
+    for root in ("/.memory-bank/", "/llm-wiki/"):
+        if root in ref:
+            return ref.rsplit(root, 1)[1]
+    return ref
 
 
 def _index_name(profile: str, doc: sources.Doc) -> str:
@@ -116,6 +148,9 @@ def _reconcile(indexer: "Indexer", profile: str) -> Report:
         name = _index_name(profile, doc)
         if name not in seen:
             continue  # an index this pass skips or does not build
+        if doc.kind == "description" and not indexer.index(name).rows(
+                "SELECT 1 FROM sources WHERE ref = ? AND kind != 'description'", (doc.ref,)):
+            continue  # what it described was deleted: the description goes with it
         try:
             raw = doc.path.read_bytes()
             mtime = doc.path.stat().st_mtime
@@ -131,7 +166,7 @@ def _reconcile(indexer: "Indexer", profile: str) -> Report:
                       "AND project_id IS ?", (doc.kind, doc.ref, digest, doc.scope, doc.project_id)):
             report.unchanged += 1
             continue
-        result = chunk_document(raw if is_binary(raw) else _redact(raw.decode("utf-8")), source=doc.kind, ref=doc.ref, date=day(mtime), scope=doc.scope)
+        result = document_chunks(doc, raw if is_binary(raw) else _redact(raw.decode("utf-8")), mtime)
         source = Source(doc.kind, doc.ref, doc.scope, doc.project_id, sources.machine(), digest, mtime)
         index.put_source(source, result.chunks, note=result.note).result()
         report.indexed += 1
@@ -140,7 +175,7 @@ def _reconcile(indexer: "Indexer", profile: str) -> Report:
         return report
     for name in names:
         index = indexer.index(name)
-        for kind, ref in index.rows("SELECT kind, ref FROM sources WHERE kind IN (?, ?)", FILE_KINDS):
+        for kind, ref in index.rows("SELECT kind, ref FROM sources WHERE kind IN (?, ?, ?)", FILE_KINDS):
             if (kind, ref) not in seen[name]:
                 index.delete_source(kind, ref).result()
                 report.removed += 1
@@ -161,8 +196,7 @@ def _put_session(indexer: "Indexer", profile: str, session: sources.Session) -> 
     index = indexer.index(profile)
     scope = sources.scope_label(session.project_id)
     put = False
-    for kind, items in (("session", [(text, ts) for _, text, ts in session.messages]),
-                        ("compaction", session.compactions)):
+    for kind, items in (("session", session.messages), ("compaction", session.compactions)):
         if not items:  # a successful read with nothing visible left (all undone): drop what was indexed
             if index.rows("SELECT 1 FROM sources WHERE kind = ? AND ref = ?", (kind, session.id)):
                 index.delete_source(kind, session.id).result()
@@ -170,7 +204,8 @@ def _put_session(indexer: "Indexer", profile: str, session: sources.Session) -> 
             continue
         digest = "%d:%s" % (session.rewind_count, hashlib.sha256(repr(items).encode("utf-8")).hexdigest())
         source = Source(kind, session.id, scope, session.project_id, sources.machine(), digest, session.updated_at)
-        index.put_source(source, message_chunks(kind, session.id, scope, items)).result()
+        index.put_source(source, turn_chunks(scope, items) if kind == "session"
+                         else message_chunks(kind, scope, items)).result()
         put = True
     return put
 

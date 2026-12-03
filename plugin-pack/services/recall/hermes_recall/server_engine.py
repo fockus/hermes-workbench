@@ -129,8 +129,9 @@ class Engine:
 
     def _idle_loop(self) -> None:
         while not self.stop.wait(IDLE_CHECK_SECONDS):
-            if self.embedder is not None:
-                self.embedder.check_idle()
+            for model in (self.embedder, self.reranker):
+                if hasattr(model, "check_idle"):
+                    model.check_idle()
 
     def _failed(self, name: str, error: str) -> None:
         self.errors[name] = error
@@ -210,6 +211,7 @@ class Engine:
                             datetime.fromtimestamp(newest, timezone.utc).isoformat(timespec="seconds")})
         embedder = self.embedder
         return {"model": embedder.model_id if embedder else None, "loaded": bool(embedder and embedder.loaded),
+                "reranker": self.reranker is not None,
                 "missing": list(self.missing), "indexes": indexes, "rebuild": self.rebuild.state(),
                 "eval": self._eval(), "last_error": self.last_error}
 

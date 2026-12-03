@@ -49,6 +49,11 @@ class Client:
         """``kind``: ``session-end`` (the model's summary of an ended session) or ``compaction`` (Hermes's own)."""
         self._call("POST", "/v1/index/" + kind, {"profile": profile, "session_id": session_id, "summary": summary})
 
+    def changes(self, profile: str, marks: dict[str, str], settled_before: float, limit: int) -> dict:
+        """Redacted new texts of the profile's sessions and notes since ``marks`` (the service's ``changes``)."""
+        return self._dict(self._call("POST", "/v1/changes", {"profile": profile, "marks": marks, "limit": limit,
+                                                             "settled_before": settled_before}, 120.0))
+
     def delete_session(self, profile: str, session_id: str, timeout: float | None = None) -> int:
         path = "/v1/sessions/%s?profile=%s" % (quote(session_id, safe=""), quote(profile, safe=""))
         removed = self._dict(self._call("DELETE", path, None, timeout)).get("removed")

@@ -209,10 +209,12 @@ class Index:
         return [cid for cid, _ in found], np.stack([np.frombuffer(b, dtype=np.float32) for _, b in found])
 
     def missing_vectors(self, model_id: str, limit: int = 256) -> list[tuple[int, str]]:
-        """Up to ``limit`` ``(chunk_id, header + text)`` pairs without a vector of ``model_id``."""
+        """Up to ``limit`` ``(chunk_id, header + text)`` pairs without a vector of ``model_id``. Compaction
+        summaries get none: search reads them only when the turns they repeat gave too few hits."""
         return self.rows(
-            "SELECT c.id, c.header || char(10) || c.text FROM chunks c LEFT JOIN vectors v "
-            "ON v.chunk_id = c.id AND v.model_id = ? WHERE v.chunk_id IS NULL ORDER BY c.id LIMIT ?",
+            "SELECT c.id, c.header || char(10) || c.text FROM chunks c JOIN sources s ON s.id = c.source_id "
+            "LEFT JOIN vectors v ON v.chunk_id = c.id AND v.model_id = ? "
+            "WHERE v.chunk_id IS NULL AND s.kind != 'compaction' ORDER BY c.id LIMIT ?",
             (model_id, limit))
 
 

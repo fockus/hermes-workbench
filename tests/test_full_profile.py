@@ -22,7 +22,7 @@ class FullProfile(unittest.TestCase):
         self.assertIn('references/lm-evaluation-harness/benchmark-guide.md', account['not_redistributed_verbatim']['mlops-model-lifecycle'])
         self.assertEqual(account['protected_skill_names'], ['requesting-code-review', 'systematic-debugging', 'test-driven-development'])
         self.assertEqual(account['plugins_not_requested'], ['omh', 'soul-composer', 'workflows'])
-        self.assertEqual(len(account['plugins_requested_without_enable']), 26)
+        self.assertEqual(len(account['plugins_requested_without_enable']), 29)
         self.assertEqual(account['plugin_owned_skill_visibility'], 'not verified')
         self.assertFalse(account['activation_verified'])
 

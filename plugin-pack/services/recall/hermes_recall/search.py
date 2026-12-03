@@ -8,14 +8,14 @@ opens nothing itself. ``scope`` is the request's ``{kind, project_id}``: ``folde
 project id search ``project:<id>``, anything else ``general``; ``wiki:shared`` is always added
 (REQ-009). ``all_scopes=True`` searches every scope of the profile's index plus the shared wiki (REQ-010).
 
-BM25 (FTS5) and dense cosine lists, each limited to the scope set, are fused by RRF (k=60); a hit's
+BM25 (FTS5) and dense cosine lists, each limited to the scope set, are fused by RRF (k=5); a hit's
 ``channels`` names every list that found it. Each channel is ranked once across both indexes (BM25 by
 FTS5's ``bm25()`` with N, document frequencies and average length shared by both indexes, dense by
 cosine), so the shared wiki's best chunk does not tie with the profile's best. Dense is skipped and ``degraded=True`` when there is no
 embedder, an index's ``model_id()`` differs from the embedder's, or an index with chunks has no vectors;
 ``degraded=True`` also when hits were found and none of them came from dense (the scope is not embedded yet).
 Wiki hits are expanded by one hop of wiki links (``search_graph``). ``reranker(query, fragments)``
-reorders the top 20 fused hits by its scores (REQ-012); scores stay the RRF scores (plus the recency bonus).
+reorders the top 30 fused hits by its scores (REQ-012); scores stay the RRF scores (plus the recency bonus).
 
 Query-time only, nothing is indexed differently: exact-duplicate chunk texts are collapsed, keeping the
 copy of the higher-priority source (memory_bank over wiki over sessions, then the newer chunk); every
@@ -26,6 +26,7 @@ on or after it, both refused with ValueError when malformed.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -39,11 +40,12 @@ import numpy as np
 
 from hermes_recall.search_graph import Candidate, expand
 
-RRF_K = 60
+log = logging.getLogger(__name__)
+RRF_K = 5  # measured: 60 lets a passage both channels rank twentieth pass one that meaning alone ranks first
 MAX_K = 20
-RERANK_TOP = 20
+RERANK_TOP = 30
 CANDIDATES = 50  # length of each channel's list before fusion
-FRAGMENT = 400
+POOL_CUT = 4 * CANDIDATES  # matches of one index, best by its own BM25, rescored with the shared statistics
 SHARED_WIKI = "shared-wiki"
 SHARED_SCOPE = "wiki:shared"
 _WORD = re.compile(r"\w+")
@@ -140,26 +142,6 @@ def _dedup(cands: list[Candidate]) -> list[Candidate]:
     return out
 
 
-def dense_reranker(embedder) -> Reranker:
-    """A deterministic second-look reranker: the cosine between the query embedding and each top-20 fragment's
-    document embedding, both computed through the already-loaded embedder (no new model, no download). Fragments
-    are embedded in one batch per search; a zero vector scores 0.0 rather than an undefined cosine. Ties keep the
-    fused order (``sorted`` is stable), so the reranker only changes what it can separate.
-    """
-
-    def rerank(query: str, fragments: list[str]) -> list[float]:
-        if not fragments:
-            return []
-        qvec = np.asarray(embedder.embed_query(query), dtype=np.float32)
-        docs = np.asarray(embedder.embed_documents(list(fragments)), dtype=np.float32)
-        qnorm = float(np.linalg.norm(qvec)) or 1.0
-        dnorm = np.linalg.norm(docs, axis=1)
-        dnorm[dnorm == 0] = 1.0
-        return [float(score) for score in (docs @ qvec) / (dnorm * qnorm)]
-
-    return rerank
-
-
 def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int = 8, all_scopes: bool = False,
            embedder=None, reranker: Reranker | None = None, source: str | None = None,
            since: str | None = None) -> Result:
@@ -178,12 +160,37 @@ def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int =
     qvec = None
     if model is not None and True in ready.values():
         qvec = np.asarray(embedder.embed_query(query), dtype=np.float32)
-    lists: dict[str, list[tuple[float, str, int]]] = {"bm25": bm25_shared(pools, query, allowed, source), "dense": []}
+    filters = {"source": source, "since": since}
+    ranked = _dedup(_fuse(pools, ready, model, query, qvec, allowed, compactions=False, **filters))
+    if reranker is not None and ranked:
+        top = ranked[:RERANK_TOP]
+        try:
+            scores = list(reranker(query, [c.row.text for c in top]))
+            ranked = [top[i] for i in sorted(range(len(top)), key=lambda i: -scores[i])] + ranked[RERANK_TOP:]
+        except Exception:  # noqa: BLE001 - the fused order is an answer too
+            log.exception("recall: the reranker failed")
+    if len(ranked) < k:  # a compaction summary repeats turns that are indexed themselves: it only fills free places
+        ranked += _fuse(pools, ready, model, query, qvec, allowed, compactions=True, **filters)
+    if not any("dense" in c.channels for c in ranked):
+        degraded = True  # only BM25 answered for this scope set
+    ranked = _dedup(ranked)[:k]  # a duplicate must not take a top-k slot from a unique chunk
+    seen = {c.row.text for c in ranked}
+    for cand in expand(dict(pools), ranked, allowed):
+        if cand.row.text not in seen and _allows(cand.row, source, since):
+            seen.add(cand.row.text)
+            ranked.append(cand)
+    return Result([_hit(c) for c in ranked], model, degraded)
+
+
+def _fuse(pools, ready: dict, model: str | None, query: str, qvec, allowed: set[str] | None,
+          **filters) -> list[Candidate]:
+    """The candidates of both channels under ``filters`` (``_filter_sql``), best fused score first."""
+    lists: dict[str, list[tuple[float, str, int]]] = {"bm25": bm25_shared(pools, query, allowed, **filters), "dense": []}
     rows: dict[str, dict] = {}
     for name, idx in pools:
         ids = {cid for _, owner, cid in lists["bm25"] if owner == name}
         if qvec is not None and ready[name]:
-            dense = _dense(idx, model, qvec, allowed, source)
+            dense = _dense(idx, model, qvec, allowed, **filters)
             lists["dense"] += [(key, name, cid) for cid, key in dense]
             ids.update(cid for cid, _ in dense)
         rows[name] = idx.chunks(ids)
@@ -193,7 +200,7 @@ def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int =
             # the indexer may have replaced or rescoped the chunk since the channel query
             if cid not in rows[name] or (allowed is not None and rows[name][cid].scope not in allowed):
                 continue
-            if not _allows(rows[name][cid], source, since):
+            if not _allows(rows[name][cid], filters["source"], filters["since"]):
                 continue
             cand = fused.setdefault((name, cid), Candidate(name, rows[name][cid]))
             cand.score += 1.0 / (RRF_K + rank)
@@ -202,21 +209,7 @@ def search(indexes: Callable, *, profile: str, scope: dict, query: str, k: int =
     # one, so recall of older memory keeps its rank and only near-ties go to the newer chunk.
     for cand in fused.values():
         cand.score += RECENCY_WEIGHT * _recency(cand.row.header)
-    if not any("dense" in c.channels for c in fused.values()):
-        degraded = True  # only BM25 answered for this scope set
-    ranked = sorted(fused.values(), key=lambda c: -c.score)
-    if reranker is not None and ranked:
-        top = ranked[:RERANK_TOP]
-        scores = list(reranker(query, [c.row.text[:FRAGMENT] for c in top]))
-        order = sorted(range(len(top)), key=lambda i: -scores[i])
-        ranked = [top[i] for i in order] + ranked[RERANK_TOP:]
-    ranked = _dedup(ranked)[:k]  # a duplicate must not take a top-k slot from a unique chunk
-    seen = {c.row.text for c in ranked}
-    for cand in expand(dict(pools), ranked, allowed):
-        if cand.row.text not in seen and _allows(cand.row, source, since):
-            seen.add(cand.row.text)
-            ranked.append(cand)
-    return Result([_hit(c) for c in ranked], model, degraded)
+    return sorted(fused.values(), key=lambda c: -c.score)
 
 
 def _dense_ready(idx, model: str | None) -> bool | None:
@@ -228,15 +221,22 @@ def _dense_ready(idx, model: str | None) -> bool | None:
     return idx.model_id() == model and bool(idx.rows("SELECT 1 FROM vectors WHERE model_id = ? LIMIT 1", (model,)))
 
 
-def _scope_sql(allowed: set[str] | None, source: str | None = None) -> tuple[str, list[str]]:
-    """The SQL of the scope set and of the source filter (both read ``sources``, which every channel query joins)."""
-    where, args = "", []
+def _filter_sql(allowed: set[str] | None, source: str | None = None, since: str | None = None,
+                compactions: bool | None = None) -> tuple[str, list[str]]:
+    """The SQL of the scope set and of the source and since filters over ``chunks c JOIN sources s``. They cut
+    inside each channel's query: filtering a finished top list would lose every match ranked below it."""
+    where, args = " AND s.kind != 'description'", []
     if allowed is not None:
         where += " AND s.scope IN (%s)" % ",".join("?" * len(allowed))
         args += sorted(allowed)
     if source is not None:
         where += " AND s.kind = ?"
         args.append(source)
+    if since is not None:  # the chunk's own date: the ten characters before " · scope]" (chunker.header)
+        where += " AND substr(c.header, length(c.header) - length(s.scope) - 13, 10) >= ?"
+        args.append(since)
+    if compactions is not None:
+        where += " AND s.kind %s 'compaction'" % ("=" if compactions else "!=")
     return where, args
 
 
@@ -250,7 +250,7 @@ def _bm25(idx, query: str, allowed: set[str] | None, source: str | None = None) 
     cutting its list before filtering would let other scopes crowd the current one out)."""
     if not _WORD.search(query):
         return []
-    where, args = _scope_sql(allowed, source)
+    where, args = _filter_sql(allowed, source)
     return [(cid, rank) for cid, rank in idx.rows(
         "SELECT f.rowid, f.rank FROM chunks_fts f JOIN chunks c ON c.id = f.rowid JOIN sources s ON s.id = c.source_id "
         "WHERE chunks_fts MATCH ?" + where + " ORDER BY f.rank LIMIT ?", [_match(query), *args, CANDIDATES])]
@@ -304,22 +304,20 @@ def _hits(tokens: list[str], phrase: tuple[str, ...]) -> int:
     return sum(1 for i in range(len(tokens) - n + 1) if tuple(tokens[i:i + n]) == phrase)
 
 
-def bm25_shared(pools, query: str, allowed: set[str] | None, source: str | None = None) -> list[tuple[float, str, int]]:
+def bm25_shared(pools, query: str, allowed: set[str] | None, **filters) -> list[tuple[float, str, int]]:
     """The best ``CANDIDATES`` ``(key, index name, chunk id)``, best first: FTS5's ``bm25()`` as one table over
     every pool would give it (N, document frequency per phrase and average length summed over the pools).
-    Every scope-filtered match of every pool is scored before the cut: an index's own top list is ordered by
-    its own statistics and can miss the shared best. Ranks of separate indexes are not comparable: a sparse
+    Each pool gives its best ``POOL_CUT`` matches by its own BM25, far more than the cut: an index's own top list
+    is ordered by its own statistics, and a short one can miss the shared best. Ranks of separate indexes are not comparable: a sparse
     wiki's own document frequency would let a weak wiki chunk outrank a strong profile chunk (eval_merge)."""
     phrases = _phrases(query)
     if not phrases:
         return []
-    where, args = _scope_sql(allowed, source)
-    # ponytail: tokenises every matching chunk per search, linear in the matches; past ~50k matches per query,
-    # keep a persistent fts5vocab(instance) table in the store and take term frequencies from SQL.
+    where, args = _filter_sql(allowed, **filters)
     found = [(name, idx.rows(
         "SELECT f.rowid, f.body, d.sz FROM chunks_fts f JOIN chunks_fts_docsize d ON d.id = f.rowid "
-        "JOIN chunks c ON c.id = f.rowid JOIN sources s ON s.id = c.source_id WHERE chunks_fts MATCH ?" + where,
-        [_match(query), *args])) for name, idx in pools]
+        "JOIN chunks c ON c.id = f.rowid JOIN sources s ON s.id = c.source_id WHERE chunks_fts MATCH ?" + where
+        + " ORDER BY f.rank LIMIT ?", [_match(query), *args, POOL_CUT])) for name, idx in pools]
     if not any(rows for _, rows in found):
         return []
     n = tokens = 0
@@ -341,29 +339,53 @@ def bm25_shared(pools, query: str, allowed: set[str] | None, source: str | None 
     return sorted(out, key=lambda e: e[0])[:CANDIDATES]
 
 
-def _dense(idx, model: str, qvec: np.ndarray, allowed: set[str] | None,
-           source: str | None = None) -> list[tuple[int, float]]:
+def _dense(idx, model: str, qvec: np.ndarray, allowed: set[str] | None, **filters) -> list[tuple[int, float]]:
     """``(chunk id, -cosine)``, best first."""
     # ponytail: brute-force cosine over all chunks of the scope; switch to an ANN index (hnswlib or sqlite-vec) when a scope passes ~200k chunks.
     ids, mat = idx.vectors(model)
     if not ids or mat.shape[1] != qvec.shape[0]:
         return []
     ids = np.asarray(ids)
-    if allowed is not None or source is not None:
-        where, args = _scope_sql(allowed, source)
-        inside = {cid for (cid,) in idx.rows(
-            "SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE 1 = 1" + where, args)}
-        keep = np.fromiter((cid in inside for cid in ids), dtype=bool, count=len(ids))
-        ids, mat = ids[keep], mat[keep]
+    where, args = _filter_sql(allowed, **filters)
+    inside = {cid for (cid,) in idx.rows(
+        "SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE 1 = 1" + where, args)}
+    keep = np.fromiter((cid in inside for cid in ids), dtype=bool, count=len(ids))
+    ids, mat = ids[keep], mat[keep]
     if not len(ids):
         return []
-    norms = np.linalg.norm(mat, axis=1) * (np.linalg.norm(qvec) or 1.0)
-    cosine = (mat @ qvec) / np.where(norms == 0, 1.0, norms)
+    norms = np.linalg.norm(mat, axis=1)
+    mat, qvec = mat / np.where(norms == 0, 1.0, norms)[:, None], qvec / (np.linalg.norm(qvec) or 1.0)
+    cosine = mat @ qvec
+    _described(idx, model, qvec, ids, mat, cosine)
     return [(int(ids[i]), -float(cosine[i])) for i in np.argsort(-cosine, kind="stable")[:CANDIDATES]]
+
+
+def _described(idx, model: str, qvec: np.ndarray, ids: np.ndarray, mat: np.ndarray, cosine: np.ndarray) -> None:
+    """Raise ``cosine`` of the passages that the best matching descriptions lead to: a description speaks the
+    question's language where its source may not, and it votes with its own score for the passage of that source
+    closest to it. Only passages already in ``ids`` (inside the search's filters) gain."""
+    notes = idx.rows("SELECT s.ref, v.blob FROM vectors v JOIN chunks c ON c.id = v.chunk_id "
+                     "JOIN sources s ON s.id = c.source_id WHERE s.kind = 'description' AND v.model_id = ?", (model,))
+    if not notes:
+        return
+    vectors = np.stack([np.frombuffer(blob, dtype=np.float32) for _, blob in notes])
+    vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1), 1e-9)[:, None]
+    votes = vectors @ qvec
+    at = {int(cid): row for row, cid in enumerate(ids)}
+    passages: dict[str, list[int]] = {}
+    for cid, ref in idx.rows("SELECT c.id, s.ref FROM chunks c JOIN sources s ON s.id = c.source_id "
+                             "WHERE s.kind != 'description'"):
+        if cid in at:
+            passages.setdefault(ref, []).append(at[cid])
+    reachable = [i for i in np.argsort(-votes, kind="stable") if notes[i][0] in passages][:CANDIDATES]
+    for i in reachable:
+        rows = passages[notes[i][0]]
+        best = rows[int(np.argmax(mat[rows] @ vectors[i]))]
+        cosine[best] = max(cosine[best], votes[i])
 
 
 def _hit(cand: Candidate) -> Hit:
     row = cand.row
     lines = tuple(int(x) for x in row.lines.split("-")) if row.lines else None
-    return Hit(source=row.kind, ref=row.ref, lines=lines, scope=row.scope, fragment=row.text[:FRAGMENT],
+    return Hit(source=row.kind, ref=row.ref, lines=lines, scope=row.scope, fragment=row.text,
                score=cand.score, channels=tuple(cand.channels))

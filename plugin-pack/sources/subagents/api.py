@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import contextvars
 import copy
-import importlib
 import json
 import logging
 import sys
@@ -33,7 +32,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Literal
 
 from .api_hooks import ApiControls, schema_errors, spawn_folder, with_errors
-from .api_step import runner_class, step_fields
+from .api_step import runner_class, runner_module, step_fields
 from .callers import CallerMap, active_parent
 from .calls import Calls
 from .kanban_store import get_store
@@ -153,7 +152,8 @@ class SubagentsAPI(ApiControls):
         refusal = self._vet(run)
         if refusal:
             return self._finish(run, "failed", refusal)
-        if runner_class() is None:
+        module = runner_module()
+        if module is None or runner_class(module) is None:
             return self._finish(run, "failed", NOT_INSTALLED % (agent.name, harness, chosen))
         if not workspace:
             return self._finish(run, "failed", NO_WORKSPACE % agent.name)
@@ -166,10 +166,10 @@ class SubagentsAPI(ApiControls):
         if verdict == QUEUED:
             return self._queued(run, run["id"])
         if not background:
-            return self._harness(run, agent, harness, chosen, schema, workspace)
+            return self._harness(run, agent, harness, chosen, schema, workspace, module)
         started = self._result(run, "running", "%s running in the %s harness" % (run["id"], harness))
         threading.Thread(target=contextvars.copy_context().run, args=(self._harness, run, agent, harness, chosen,
-                         schema, workspace), name="subagents-api-%s" % run["id"], daemon=True).start()
+                         schema, workspace, module), name="subagents-api-%s" % run["id"], daemon=True).start()
         return started
 
     def _admit(self, run: dict, provider: str, root_task: str, session: str) -> str:
@@ -254,11 +254,10 @@ class SubagentsAPI(ApiControls):
                             % (lease, get_limiter().position(lease)))
 
     def _harness(self, run: dict, agent: AgentDef, harness: str, model: str, schema: dict | None,
-                 workspace: str) -> AgentResult:
+                 workspace: str, module: Any) -> AgentResult:
         try:
-            module = importlib.import_module("harnessrunner")
             runner = runner_class(module)()
-            fields = step_fields(run, agent, harness, model, schema, workspace)
+            fields = step_fields(run, agent, harness, model, schema, workspace, module)
             result = runner.run_step(getattr(module, "StepSpec", SimpleNamespace)(**fields))  # protocol is structural
         except Exception as exc:  # a refused or broken step is the run's failure, never the caller's crash
             return self._finish(run, "failed", "%s harness: %s: %s" % (harness, type(exc).__name__, exc))

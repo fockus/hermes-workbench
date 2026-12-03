@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Literal, Sequence
 if TYPE_CHECKING:  # the store needs numpy; the server's ``--check`` must run without it
     from hermes_recall.store import Index
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # 2: heading paths, whole turns, short refs in the chunk header
 REDACTION_VERSION = 1
 CURRENT = {"format_version": str(FORMAT_VERSION), "redaction_version": str(REDACTION_VERSION)}
 _MARKS = "SELECT key, value FROM index_meta WHERE key IN ('format_version', 'redaction_version')"

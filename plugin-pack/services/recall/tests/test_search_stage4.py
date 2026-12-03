@@ -1,4 +1,4 @@
-"""Stage 4 of plan rag-recall-quality: near-duplicate collapse (and the conditional dense reranker).
+"""Stage 4 of plan rag-recall-quality: near-duplicate collapse (and the reranker hook).
 
 Runs on the service runtime:
 
@@ -98,32 +98,13 @@ class NearDupTest(Case):
         self.assertEqual(len(hits), 2, [h.fragment for h in hits])
 
 
-class FakeEmbedder:
-    """Deterministic stand-in: the query is e1, a fragment containing ``target`` embeds to e1, others to e2."""
-
-    model_id = "fake"
-
-    def embed_query(self, text: str) -> list[float]:
-        return [1.0, 0.0]
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return [[1.0, 0.0] if "target" in text else [0.0, 1.0] for text in texts]
-
-
 class RerankerTest(Case):
-    def test_dense_reranker_scores_the_dense_relevant_fragment_higher(self) -> None:
-        rerank = search_mod.dense_reranker(FakeEmbedder())
-        scores = list(rerank("target query", ["irrelevant filler", "target fragment"]))
-        self.assertEqual(len(scores), 2)
-        self.assertGreater(scores[1], scores[0])
-        self.assertEqual(scores, list(rerank("target query", ["irrelevant filler", "target fragment"])))
-
     def test_search_reranker_fixes_a_bm25_order(self) -> None:
         # BM25 (and so the fused order) favours raw repetition: the spam chunk says "zebracorn" four times.
         self.put("p", "session", "spam", [(TODAY, "zebracorn zebracorn zebracorn zebracorn filler filler")])
         self.put("p", "session", "good", [(TODAY, "target answer: zebracorn once")])
         self.assertEqual(self.find("zebracorn")[0].ref, "spam")
-        hits = self.find("zebracorn", reranker=search_mod.dense_reranker(FakeEmbedder()))
+        hits = self.find("zebracorn", reranker=lambda _query, texts: [float("target" in text) for text in texts])
         self.assertEqual(hits[0].ref, "good")
 
 
