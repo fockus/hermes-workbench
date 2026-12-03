@@ -7,7 +7,7 @@ in ``QueryEmbedder``) and four threads, all stopped by ``close()``:
   the status ``last_error``, and the service serves anyway;
 * jobs: index writes in arrival order; after the queue drains, ``embed_pending`` one batch at a time
   until it returns 0 or a job is queued. A job's error becomes its index's ``last_error``;
-* idle: ``check_idle()`` every second (REQ-019: unload after 15 idle minutes with no request);
+* idle: ``check_idle()`` every second (REQ-019: unload after 30 idle minutes with no request);
 * rebuild (server_rebuild, REQ-026).
 
 The 5-minute rule is ``fresh(profile)`` before every search: ``reconcile(profile)`` when the profile was

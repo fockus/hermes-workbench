@@ -1,4 +1,4 @@
-"""Idle unload for any ``Embedder`` (REQ-019): unload after 15 minutes without an embed call.
+"""Idle unload for any ``Embedder`` (REQ-019): unload after 30 minutes without an embed call.
 
 The service's background idle check calls ``check_idle()`` at least every 5 s; that thread lives in
 server.py. Time comes from ``time.monotonic()`` (looked up at call time) or an injected ``clock``.
@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Callable
 
-IDLE_SECONDS = 15 * 60
+IDLE_SECONDS = 30 * 60
 
 
 class IdleEmbedder:

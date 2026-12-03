@@ -17,7 +17,7 @@ from rc_ref_store import Index
 
 WORD = re.compile(r"\w{2,}", re.UNICODE)
 SESSION_KINDS = ("session", "session_summary", "compaction")
-IDLE, STALE = 900.0, 300.0
+IDLE, STALE = 1800.0, 300.0
 
 
 def _redact(text: str) -> str:

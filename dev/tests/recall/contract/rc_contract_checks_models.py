@@ -79,15 +79,15 @@ def check_req_019(product, env, monkeypatch):
     with running(product, env, embedder=embedder) as svc:
         svc.find("ibex grazing", "ibex")
         require(r, svc.status().get("loaded") is True, "status does not report the model loaded after use")
-        env.clock.advance(14 * 60)
+        env.clock.advance(29 * 60)
         early = svc.status().get("loaded"), embedder.unloads
         env.clock.advance(65)
         unloaded = eventually(lambda: embedder.unloads >= 1, 8)  # no request: the background idle check
         after = svc.status().get("loaded")
         svc.hits("ibex grazing")
         reloaded = svc.status().get("loaded")
-    require(r, early == (True, 0), "the model was unloaded before 15 idle minutes: %r" % (early,))
-    require(r, unloaded, "the model stayed loaded after 15 idle minutes with no request")
+    require(r, early == (True, 0), "the model was unloaded before 30 idle minutes: %r" % (early,))
+    require(r, unloaded, "the model stayed loaded after 30 idle minutes with no request")
     require(r, after is False, "status still reports the model loaded after the idle unload")
     require(r, reloaded is True, "a search after the idle unload did not load the model again")
 

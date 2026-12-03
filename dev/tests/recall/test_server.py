@@ -247,14 +247,14 @@ def test_a_chunk_written_while_the_rebuild_switches_models_gets_a_vector(recall_
         ix.close()
 
 
-def test_idle_model_unloads_after_15_minutes_with_no_request(recall_home, monkeypatch):
+def test_idle_model_unloads_after_30_minutes_with_no_request(recall_home, monkeypatch):
     write(recall_home / ".memory-bank" / "ibex.md", "# Ibex\nthe ibex grazing note\n")
     embedder, offset, real = Recorder(), [0.0], time.monotonic
     monkeypatch.setattr(time, "monotonic", lambda: real() + offset[0])
     with serve(recall_home, embedder=embedder) as srv:
         found(srv, "ibex grazing", "ibex")
         loaded = call(srv, "GET", "/v1/status")[1]["loaded"]
-        offset[0] += 15 * 60 + 1
+        offset[0] += 30 * 60 + 1
         unloaded = eventually(lambda: embedder.unloads >= 1, 8)
         after = call(srv, "GET", "/v1/status")[1]["loaded"]
 

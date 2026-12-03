@@ -33,11 +33,11 @@ def test_idle_wrapper_keeps_identity_and_is_lazy(idle):
     assert FakeSession.opened == []
 
 
-def test_idle_unload_after_15_minutes_not_before_and_reload_on_call(idle):
+def test_idle_unload_after_30_minutes_not_before_and_reload_on_call(idle):
     emb, clock = idle
     emb.embed_query("alpha")
     assert emb.loaded is True
-    clock.now += 14 * 60 + 59
+    clock.now += 29 * 60 + 59
     assert emb.check_idle() is False and emb.loaded is True
     clock.now += 1
     assert emb.check_idle() is True and emb.loaded is False
@@ -50,11 +50,11 @@ def test_idle_unload_after_15_minutes_not_before_and_reload_on_call(idle):
 def test_idle_timer_resets_on_every_call(idle):
     emb, clock = idle
     emb.embed_query("alpha")
-    clock.now += 10 * 60
+    clock.now += 20 * 60
     emb.embed_documents(["beta"])
-    clock.now += 10 * 60
+    clock.now += 20 * 60
     assert emb.check_idle() is False and emb.loaded is True
-    clock.now += 5 * 60
+    clock.now += 10 * 60
     assert emb.check_idle() is True and emb.loaded is False
 
 
@@ -62,7 +62,7 @@ def test_idle_empty_batch_does_not_report_loaded(idle):
     emb, clock = idle
     assert emb.embed_documents([]) == []
     assert emb.loaded is False
-    clock.now += 15 * 60
+    clock.now += 30 * 60
     assert emb.check_idle() is False
 
 
@@ -75,7 +75,7 @@ def test_idle_default_clock_is_time_monotonic(models_home, monkeypatch):
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     emb = IdleEmbedder(load("pplx-v1"))
     emb.embed_query("alpha")
-    now[0] += 15 * 60
+    now[0] += 30 * 60
     assert emb.check_idle() is True and emb.loaded is False
 
 

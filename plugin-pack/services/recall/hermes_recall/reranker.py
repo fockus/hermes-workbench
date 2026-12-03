@@ -43,7 +43,7 @@ def folder() -> Path:
 
 
 class OnnxReranker:
-    """``reranker(query, passages) -> scores``; loads on first use and unloads after 15 idle minutes."""
+    """``reranker(query, passages) -> scores``; loads on first use and unloads after 30 idle minutes."""
 
     def __init__(self, path: Path, *, clock: Callable[[], float] = time.monotonic):
         self.path, self._clock = path, clock
