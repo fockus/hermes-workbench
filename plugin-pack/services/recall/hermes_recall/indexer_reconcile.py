@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
 from hermes_recall import sources
-from hermes_recall.chunker import Chunk, chunk_document, is_binary
+from hermes_recall.chunker import TITLE_CHARS, Chunk, chunk_document, is_binary
 from hermes_recall.indexer_secrets import INCOMPLETE, SecretsUnavailable, clear_incomplete, owner_scope
 from hermes_recall.store import Source
 
@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 
 FILE_KINDS = ("memory_bank", "wiki")
 SESSION_KINDS = ("session", "session_summary", "compaction")
-TITLE_CHARS = 300  # of the question; the chunker cuts the title to its own limit
 
 
 @dataclass

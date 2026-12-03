@@ -26,10 +26,11 @@ MAX_TOKENS = 400
 OVERLAP = 0.2
 CAP = 2000
 MIN_SECTION = 80  # a section whose body is shorter goes on into the next one
+TITLE_CHARS = 300  # of a heading, in the path its passages carry
 CRUMB_TOKENS = 60  # the ``[title › section]`` line at most
 _TOKEN = re.compile(r"\w+|[^\w\s]")
 _PIECE = re.compile(r"\s*(?:\w+|[^\w\s])")  # one estimator token with the whitespace before it
-_HEADING = re.compile(r"^(#{1,6})(?:\s+(.*?))?[\s#]*$")
+_HEADING = re.compile(r"^(#{1,6})(?:\s|$)")
 _ANY_HEADING = re.compile(r"^#{1,6}(\s|$)", re.MULTILINE)
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
@@ -139,7 +140,7 @@ def _units(text: str, piece: int, budget: int) -> list[_Unit]:
             above = [h for h in above if h[0] < len(found[1])]
         path = tuple(title for _, title in above)
         if found:
-            above.append((len(found[1]), found[2] or ""))
+            above.append((len(found[1]), line[found.end():][:TITLE_CHARS].rstrip("# \t").strip()))
         tokens = estimate_tokens(line)
         if tokens <= budget:
             units.append(_Unit(number, line, tokens, heading, path))

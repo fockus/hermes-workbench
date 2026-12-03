@@ -216,3 +216,14 @@ def test_line_filling_the_whole_budget_after_a_long_line_does_not_crash():
     chunks = chunk_document(text, source="bank", ref="a.md", date="d", scope="general").chunks
 
     assert [c.lines for c in chunks] == ["1-1", "2-2"]
+
+
+def test_a_huge_heading_line_is_chunked_in_linear_time():
+    from hermes_recall.chunker import chunk_document
+
+    text = "# a" + " " * 500_000 + "b\n\nbody ##\n\n## Closed ##\n\n%s" % ("word " * 900)
+    started = time.monotonic()
+
+    chunks = chunk_document(text, source="bank", ref="a.md", date="d", scope="general").chunks
+
+    assert time.monotonic() - started < 2.0 and chunks[-1].text.startswith("[a › Closed]\n")

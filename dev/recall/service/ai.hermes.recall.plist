@@ -28,6 +28,9 @@
 		<key>PATH</key>
 		<string>@PATH@</string>
 	</dict>
+	<!-- a search waits for this process; launchd throttles the default type: 3.1 s against 0.9 s under load -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>Nice</key>
 	<integer>5</integer>
 	<key>KeepAlive</key>
