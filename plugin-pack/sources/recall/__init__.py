@@ -22,7 +22,7 @@ from .client import Client, Unavailable
 
 log = logging.getLogger(__name__)
 DEFAULT_URL = ""
-START_BUDGET = 1.0  # seconds the first-message search may take, scope lookup included (REQ-006)
+START_BUDGET = 2.5  # seconds the first-message search may take, scope lookup included (REQ-006)
 TRIGGER_BUDGET = topic_shift.BUDGET + 0.2  # seconds a topic-shift decision may take, thread start included
 COMPACTION_BUDGET = 3.0  # seconds the post-compaction search may take (a background thread, no turn waits)
 DELETE_BUDGET = 3.0  # seconds a session delete may wait for its pending turns and for the service

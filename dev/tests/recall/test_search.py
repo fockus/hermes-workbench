@@ -74,14 +74,37 @@ def test_all_scopes_returns_every_scope_of_the_profile(world):
     assert {h.scope for h in result.hits} == {"project:a", "project:b", "general", "wiki:shared"}
 
 
-def test_hit_carries_source_lines_and_a_400_character_fragment(world):
-    world.doc("default", "bank/long.md", "# Long\n\nyak " + "word " * 150)
+def test_hit_carries_source_lines_and_the_whole_passage(world):
+    world.doc("default", "bank/long.md", "# Long\n\nyak " + "word " * 150 + "answer")
 
     hit = _search(world, "yak").hits[0]
 
     assert (hit.source, hit.ref, hit.scope) == ("bank", "bank/long.md", "general")
     assert hit.lines == (1, 3)
-    assert len(hit.fragment) == 400 and hit.fragment.startswith("# Long")
+    assert hit.fragment.startswith("# Long") and hit.fragment.endswith("answer")
+
+
+def test_since_is_applied_before_the_candidate_cut(world):
+    from hermes_recall.chunker import chunk_document
+    from hermes_recall.store import Source
+
+    def put(ref, day, text):
+        chunks = chunk_document(text, source="bank", ref=ref, date=day, scope="general").chunks
+        world("default").put_source(Source("bank", ref, "general", None, "test", ref, 0.0), chunks).result()
+
+    for i in range(60):  # more and better matches than one channel keeps, all too old
+        put("old-%02d.md" % i, "2026-01-01", "puffin puffin puffin")
+    put("new.md", "2026-06-01", "a puffin seen once among many other birds of the northern coast")
+
+    assert _refs(_search(world, "puffin", since="2026-05-01")) == ["new.md"]
+
+
+def test_compaction_summaries_only_fill_places_the_turns_left(world):
+    world.doc("default", "s1", "walrus summary walrus walrus", kind="compaction")
+    world.doc("default", "s1", "the walrus question of that day", kind="session")
+
+    assert [h.source for h in _search(world, "walrus", k=1).hits] == ["session"]
+    assert [h.source for h in _search(world, "walrus", k=2).hits] == ["session", "compaction"]
 
 
 # --- RRF (REQ-011) ----------------------------------------------------------------------------------
@@ -97,7 +120,7 @@ def test_rrf_chunk_second_in_bm25_and_first_in_dense_beats_bm25_only_first(world
     result = _search(world, "zebra", embedder=embedder)
 
     assert _refs(result) == ["bank/two.md", "bank/one.md", "bank/three.md"]
-    assert [h.score for h in result.hits] == pytest.approx([1 / 62 + 1 / 61, 1 / 61, 1 / 62])
+    assert [h.score for h in result.hits] == pytest.approx([1 / 7 + 1 / 6, 1 / 6, 1 / 7])
     assert [h.channels for h in result.hits] == [("bm25", "dense"), ("bm25",), ("dense",)]
     assert result.degraded is False
 
@@ -188,20 +211,29 @@ def _tapirs(world, n=25):
         world.doc("default", "bank/tapir-%02d.md" % i, "# Tapir\n\ntapir survey number %d %s" % (i, "forest " * i))
 
 
-def test_reranker_reorders_the_top_20_fused_hits(world):
-    _tapirs(world)
+def test_reranker_reorders_the_top_30_fused_hits(world):
+    _tapirs(world, 40)
     plain = _refs(_search(world, "tapir survey", k=10))
     seen = []
 
     def reranker(query, fragments):
         seen.append(list(fragments))
-        return [float(i) for i in range(len(fragments))]  # the 20th fused hit scores highest
+        return [float(i) for i in range(len(fragments))]  # the 30th fused hit scores highest
 
     ranked = _search(world, "tapir survey", k=10, reranker=reranker)
 
-    assert len(seen) == 1 and len(seen[0]) == 20
+    assert len(seen) == 1 and len(seen[0]) == 30
     assert ranked.hits[0].fragment == seen[0][-1]
     assert _refs(ranked) != plain and len(ranked.hits) == 10
+
+
+def test_a_failing_reranker_leaves_the_fused_order(world):
+    _tapirs(world)
+
+    def broken(query, fragments):
+        raise RuntimeError("model file damaged")
+
+    assert _refs(_search(world, "tapir survey", reranker=broken)) == _refs(_search(world, "tapir survey"))
 
 
 def test_without_reranker_the_rrf_order_stays(world):

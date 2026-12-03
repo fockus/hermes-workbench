@@ -53,10 +53,11 @@ def test_turn_becomes_searchable_and_a_second_turn_keeps_the_first(recall_home):
 
         assert queued == 2
         (hit,) = index.chunks(index.fts("quokka")).values()
-        assert hit.header == "[session · s1 · 2026-11-20 · project:shop]"
+        assert hit.header == "[session · chat · 2026-11-20 · project:shop]"
+        assert hit.text == "User:\nwhere is the quokka ledger?\n\nAssistant:\nin billing/ledger.py"  # one passage
         assert (hit.kind, hit.ref, hit.scope, hit.project_id) == ("session", "s1", "project:shop", "shop")
         assert index.fts("wombat") and not index.fts("TOOL")
-        assert len(_chunk_ids(index, "session", "s1")) == 3
+        assert len(_chunk_ids(index, "session", "s1")) == 2  # one per turn
     finally:
         ix.close()
 
@@ -94,7 +95,7 @@ def test_edited_bank_file_is_re_embedded_once_and_the_other_keeps_its_vectors(re
         kept_before = _vectors(index, kept_ids)
         before = _embedded()
 
-        write(edited, "# A\nalpha otter\n\n## More\nheron heron\n")
+        write(edited, "# A\n%s\n\n## More\nheron heron\n" % ("alpha otter " * 40))
         report = ix.reconcile("default")
         new_ids = _chunk_ids(index, "memory_bank", str(edited))
         ix.embed_pending()
@@ -150,7 +151,7 @@ def test_delete_session_removes_turns_summary_compaction_and_vectors(recall_home
         assert removed == 3
         assert {ref for _, ref in _refs(index)} == {"s2"}
         assert index.rows("SELECT COUNT(*) FROM vectors WHERE chunk_id NOT IN (SELECT id FROM chunks)") == [(0,)]
-        assert index.rows("SELECT COUNT(*) FROM vectors") == [(3,)]
+        assert index.rows("SELECT COUNT(*) FROM vectors") == [(2,)]  # the turn and the summary
         assert not index.fts("s1") and index.fts("s2")
     finally:
         ix.close()
@@ -166,7 +167,7 @@ def test_catch_up_picks_up_a_session_that_ended_while_stopped(recall_home):
         early_ids = _chunk_ids(first.index("default"), "session", "early")
     finally:
         first.close()
-    assert report.sessions == 1 and len(early_ids) == 2
+    assert report.sessions == 1 and len(early_ids) == 1
     time.sleep(0.01)
     add_session(recall_home, "late", tool_round("late wombat?", "late answer"), compaction="## Goal\nlate platypus\n")
 
@@ -177,7 +178,7 @@ def test_catch_up_picks_up_a_session_that_ended_while_stopped(recall_home):
 
         assert report.sessions == 1
         assert _chunk_ids(index, "session", "early") == early_ids
-        assert len(_chunk_ids(index, "session", "late")) == 2 and not index.fts("TOOL")
+        assert len(_chunk_ids(index, "session", "late")) == 1 and not index.fts("TOOL")
         assert _refs(index, "compaction") == {("compaction", "late")}
         assert second.last_reconcile("default") is not None
     finally:

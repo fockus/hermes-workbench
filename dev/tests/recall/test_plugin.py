@@ -216,7 +216,7 @@ def test_a_slow_service_skips_the_start_search_within_the_budget(work):
         start = time.perf_counter()
         (out,) = fire(ctx, "pre_llm_call", session_id="s", user_message=START, is_first_turn=True)
         took = time.perf_counter() - start
-    assert out is None and took <= 1.3
+    assert out is None and took <= plugin_pkg.START_BUDGET + 0.3
 
 
 @pytest.mark.parametrize("answer", [(503, {"error": "recall_unavailable"}), (200, {"hits": []})])

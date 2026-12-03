@@ -270,7 +270,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     embedder, missing = open_embedder(args.model)
     for reason in missing:
         log.warning("recall: BM25 only: %s", reason)
-    server = create_server(home, port=args.port, embedder=embedder, missing=missing)
+    from hermes_recall import reranker
+
+    second_look = reranker.load()
+    if second_look is None:
+        log.info("recall: no reranker model; `python -m hermes_recall.reranker fetch` installs it")
+    server = create_server(home, port=args.port, embedder=embedder, reranker=second_look, missing=missing)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log.info("recall: serving on 127.0.0.1:%d", server.server_address[1])
     try:

@@ -41,12 +41,45 @@ def test_consecutive_chunks_overlap_by_about_a_fifth():
 def test_markdown_heading_starts_a_new_chunk():
     from hermes_recall.chunker import chunk_document
 
-    text = "# Okapi\n\nthe okapi note\n\n## Tern\n\nthe tern note\n"
+    body = "the okapi note " * 30
+    text = "# Okapi\n\n%s\n\n## Tern\n\nthe tern note\n" % body.strip()
 
     chunks = chunk_document(text, source="bank", ref="a.md", date="d", scope="general").chunks
 
-    assert [c.text.split("\n")[0] for c in chunks] == ["# Okapi", "## Tern"]
-    assert chunks[1].lines.startswith("5-")
+    assert [c.text.split("\n")[0] for c in chunks] == ["# Okapi", "[Okapi]"]
+    assert chunks[1].text == "[Okapi]\n## Tern\n\nthe tern note" and chunks[1].lines.startswith("5-")
+
+
+def test_headings_and_short_sections_join_the_section_that_follows():
+    from hermes_recall.chunker import chunk_document
+
+    text = "# Okapi\n\n## Diet\n\n### Leaves\n\nmostly at dawn\n\n## Range\n\n%s\n\n## Empty\n" % ("the Ituri forest " * 40)
+
+    chunks = chunk_document(text, source="bank", ref="a.md", date="d", scope="general").chunks
+
+    assert [c.text.split("\n")[0] for c in chunks] == ["# Okapi", "[Okapi]"]
+    assert "mostly at dawn" in chunks[0].text and "Ituri" in chunks[0].text and chunks[1].text == "[Okapi]\n## Empty"
+
+
+def test_every_chunk_of_a_long_section_names_its_headings_within_the_budget():
+    from hermes_recall.chunker import chunk_document, estimate_tokens
+
+    text = "# Okapi %s\n\n## Diet\n\n%s\n\n# Tern\n\nflies" % ("very " * 80, "leaf eaten at dawn\n" * 400)
+
+    chunks = chunk_document(text, source="bank", ref="a.md", date="d", scope="general").chunks
+
+    diet = [c for c in chunks[1:-1]]
+    assert len(diet) > 2 and all(c.text.startswith("[") and "› Diet]" in c.text or c.text.startswith("[Diet]") for c in diet)
+    assert chunks[-1].text == "# Tern\n\nflies"  # a sibling heading closes the one above
+    assert all(estimate_tokens(c.header + "\n" + c.text) <= 400 for c in chunks)
+
+
+def test_title_opens_every_chunk_but_the_first():
+    from hermes_recall.chunker import chunk_document
+
+    chunks = chunk_document("word " * 2000, source="session", ref="s", date="d", scope="general", title="why okapi?").chunks
+
+    assert not chunks[0].text.startswith("[") and all(c.text.startswith("[why okapi?]\n") for c in chunks[1:])
 
 
 def test_oversized_line_is_split_within_budget():
@@ -64,7 +97,7 @@ def test_oversized_line_is_split_within_budget():
 def test_more_than_2000_chunks_is_capped_with_a_note():
     from hermes_recall.chunker import chunk_document
 
-    text = "".join("## Part %d\n\nshort body %d\n\n" % (i, i) for i in range(3000))
+    text = "".join("## Part %d\n\n%s\n\n" % (i, "body " * 85) for i in range(3000))
 
     result = chunk_document(text, source="bank", ref="huge.md", date="d", scope="general")
 

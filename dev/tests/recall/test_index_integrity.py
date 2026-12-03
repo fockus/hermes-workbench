@@ -31,7 +31,7 @@ def test_stamp_failure_is_not_cached_and_unmarked_writes_stay_refused(recall_hom
                 ix.index("default")
         monkeypatch.undo()
 
-        assert _meta(ix.index("default")) == {"format_version": "1", "redaction_version": "1"}
+        assert _meta(ix.index("default")) == index_version.CURRENT
     finally:
         ix.close()
 
