@@ -302,7 +302,7 @@ def test_descriptions_of_deleted_chats_go_and_a_continued_chat_adds_topics(home)
     run.keep(home, service, Llm([{**extracted(), "topics": [{"title": "Later", "summary": "New turn."}]}]))
 
     text = distill.description_path(home, "s1").read_text()
-    assert "## Locks" in text and "## Later" in text and text.count("describes: ") == 1
+    assert text.count("## Locks") == 1 and "## Later" in text and text.count("describes: ") == 1
     assert not distill.description_path(home, "s2").exists()
 
 

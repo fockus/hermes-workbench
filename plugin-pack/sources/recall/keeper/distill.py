@@ -118,9 +118,11 @@ def describe(source: dict, found: list[dict], day: str, home: Path) -> None:
         topics += [(t.get("title") or "", t["summary"]) for t in part.get("topics") or [] if isinstance(t, dict) and t.get("summary")]
     if not topics:
         return
-    body = "\n".join("## %s\n\n%s\n" % (cards.one_line(head) or day, cards.one_line(text)) for head, text in topics)
+    sections = ["## %s\n\n%s\n" % (cards.one_line(head) or day, cards.one_line(text)) for head, text in topics]
+    body = "\n".join(sections)
     if source["kind"] == "session" and path.is_file():
-        text = path.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + body
+        old = path.read_text(encoding="utf-8")
+        text = "\n".join([old.rstrip("\n") + "\n", *(s for s in sections if s not in old)])  # a pass repeated after a crash
     else:
         text = "---\ndescribes: %s\nproject: %s\ndate: %s\n---\n# %s\n\n%s" % (
             source["ref"], source["project_id"] or "", day, title or source["label"], body)
