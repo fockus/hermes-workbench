@@ -29,7 +29,7 @@ a session or touch a subagent entry. A write failure is logged at debug level an
 board never fails a delegation or a turn, and no hook exceeds the 50 ms budget (local files, no network).
 
 Stage 3 adds proactive owner notifications (ADR-005/AGR-005): a child that stops as ``failed`` or
-``error`` and every running->stale flip the registry sweep reports. ``notify.py`` owns the whole
+``error`` and running->stale flips, except for internal cron sessions. ``notify.py`` owns the whole
 mechanism (config, token bucket, quiet hours, the Bot API sender thread); this module only hands it
 already-stopped entries. A hook enqueues and returns — the network runs in one daemon thread — and any
 notification failure is a debug line, never a hook failure (``notify.Notifier.event`` never raises).
@@ -324,6 +324,8 @@ class Hooks:
         stays sub-ms: ``_notify`` only filters and enqueues.
         """
         for entry in entries:
+            if entry.get("kind") == "session" and entry.get("platform") == "cron":
+                continue  # Routine cron entries remain visible on the board without an owner alert.
             self._notify(entry)
 
     def _notify(self, entry: Dict[str, Any]) -> None:

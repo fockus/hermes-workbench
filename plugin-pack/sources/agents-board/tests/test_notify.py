@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -689,6 +689,19 @@ class HookIntegrationTest(NotifierCase):
         self.assertEqual(self.board.sweep(now=later + timedelta(hours=1)), [])
         hooks.notifier.flush(1)
         self.assertEqual(len(self.sent()), 1)  # a second pass is not a second flip
+
+    def test_stale_cron_session_stays_on_board_without_a_telegram_alert(self):
+        hooks = self.hooks()
+        hooks.on_session_start(session_id="cron-test", platform="cron")
+        hooks.on_session_start(session_id="chat-test", platform="telegram", user_message="Owner chat")
+
+        self.board.sweep(now=datetime.now(UTC) + timedelta(hours=7))
+        hooks.notifier.flush(5)
+
+        entries = self.board.read()["agents"].values()
+        self.assertIn(("cron-test", "stale"), [(entry["session_id"], entry["status"]) for entry in entries])
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("Owner chat", self.sent()[0])
 
     def test_two_flips_in_one_pass_notify_twice(self):
         hooks = self.hooks({"max_per_hour": 100})
