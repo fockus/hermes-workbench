@@ -44,7 +44,7 @@ class FullProfile(unittest.TestCase):
             c = json.loads((root/'profile/config.yaml').read_text())
             self.assertEqual(c['skills']['external_dirs'], [str(root/'profile/external-skills')])
             self.assertFalse(c['plugins']['enabled'])
-            self.assertEqual(c['display']['skin'], 'claude-graphite')
+            self.assertEqual(c['display']['skin'], 'violet-nebula')
             self.assertEqual(c['display']['tui_statusbar'], 'bottom')
             launch = BASE['copy_launcher'](root, 'workbench')
             probe = root/'venv/bin/hermes'

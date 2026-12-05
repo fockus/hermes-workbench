@@ -33,6 +33,7 @@
     "LICENSES/LLM-Wiki.txt": "6efa85e896bc02d37c4152933fa8b6870b3525c6c1d3661d1b5d1a2675e93e9d",
     "patches/status-rule.patch": "872d884100d7666cba064257afeac02b0c122ab82978261988e980036a7e1a63",
     "skins/claude-graphite.yaml": "fb8f3a89c2444b81fd313d82b3eacadeeea90383184d17fc5ebabfe79c51e4e3",
+    "skins/violet-nebula.yaml": "05d1a090ec38abb2ee4943176cd7919e7dc59f992ae9f141838976587ab609fd",
     "LICENSES/Hermes-Agent.txt": "821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6"
   },
   "patched": {

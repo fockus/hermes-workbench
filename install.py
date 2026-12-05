@@ -14,7 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 LOCK = json.loads((ROOT / 'workbench.lock.json').read_text())
 PATCH = ROOT / 'patches/status-rule.patch'
-SKIN = 'skins/claude-graphite.yaml'
+SKIN = 'skins/violet-nebula.yaml'
 BUNDLE = 'tui/dist/entry.js'
 RECEIPT = '.workbench-installed.json'
 EXEC_LOCK = ROOT / 'executors.lock.json'
@@ -299,7 +299,7 @@ def full_config(dest, ui):
     config = {'skills': {'external_dirs': [str(dest/'profile/external-skills')]},
               'plugins': {'enabled': [], 'disabled': []}}
     if ui:
-        config['display'] = {'skin': 'claude-graphite', 'tui_statusbar': 'bottom'}
+        config['display'] = {'skin': 'violet-nebula', 'tui_statusbar': 'bottom'}
     with (dest/'profile/config.yaml').open('x') as out:
         json.dump(config, out, indent=2)
 
@@ -402,7 +402,7 @@ def install(dest, tree, mb, wiki, wiki_python, bins, env, ui, executors=False, *
         (dest / 'profile/skins').mkdir()
         install_ui(dest, repo, bins, env)
         if not full:
-            run([launcher, 'config', 'set', 'display.skin', 'claude-graphite'], env, dest / 'home')
+            run([launcher, 'config', 'set', 'display.skin', 'violet-nebula'], env, dest / 'home')
             run([sys.executable, '-I', ROOT / 'tests/smoke.py', dest], env, dest / 'home')
     wiki_runtime(dest, wiki, bins['uv'], wiki_python, env)
     if full:
@@ -482,7 +482,7 @@ def main():
     parser.add_argument('--full-profile', action='store_true', help='install both profile packs together, without enabling external plugins')
     parser.add_argument('--with-executors', action='store_true', help='add local user-invoked coding CLI adapters (macOS)')
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('--with-tui', action='store_true', help='also build the optional patched TUI and Graphite')
+    modes.add_argument('--with-tui', action='store_true', help='also build the optional patched TUI and Violet Nebula skin')
     modes.add_argument('--wiki', action='store_true', help='install only the standalone Wiki CLI into its own prefix')
     args = parser.parse_args()
     os.umask(0o077)

@@ -1,6 +1,6 @@
 # Hermes Workbench
 
-Hermes Workbench собирает новый изолированный профиль Hermes. Есть два режима: `--full-profile` добавляет допустимые skills и запрашивает установку внешних плагинов **без включения**; базовая установка включает только Memory Bank и LLM Wiki. В обоих режимах можно добавить Graphite и, на macOS, `/executor`. Внешние CLI, личные данные, ключи и настройки других профилей в комплект не входят.
+Hermes Workbench собирает новый изолированный профиль Hermes. Есть два режима: `--full-profile` добавляет допустимые skills и запрашивает установку внешних плагинов **без включения**; базовая установка включает только Memory Bank и LLM Wiki. В обоих режимах можно добавить TUI с темой Violet Nebula и, на macOS, `/executor`. Внешние CLI, личные данные, ключи и настройки других профилей в комплект не входят.
 
 ## Установить допустимую часть полного профиля
 
@@ -11,7 +11,7 @@ WB="$HOME/workbench-full"    # новый каталог; не действую�
 python3.14 -IB install.py --prefix "$WB" --full-profile --with-tui --with-executors
 ```
 
-`--with-tui` и `--with-executors` независимы и необязательны; для executors нужна macOS. Основная команда вызывает [установщик skills](skill-pack/README.md) и [установщик плагинов](plugin-pack/README.md). Оба используют `$WB/profile`, `$WB/home` и runtime из этого prefix. `workbench --tui`, конфиг, Graphite, внешние skills и опциональный адаптер executor привязаны к тому же профилю. Каталог `$WB/plugin-pack/runtime` содержит код, **не** второй профиль. Для MB/Wiki устанавливаются варианты из plugin pack, а не поверх уже активированных базовых адаптеров. Адреса сервисов, корпуса документов, история, маршруты executor и ключи из другого профиля не читаются.
+`--with-tui` и `--with-executors` независимы и необязательны; для executors нужна macOS. Основная команда вызывает [установщик skills](skill-pack/README.md) и [установщик плагинов](plugin-pack/README.md). Оба используют `$WB/profile`, `$WB/home` и runtime из этого prefix. `workbench --tui`, конфиг, Violet Nebula, внешние skills и опциональный адаптер executor привязаны к тому же профилю. Каталог `$WB/plugin-pack/runtime` содержит код, **не** второй профиль. Для MB/Wiki устанавливаются варианты из plugin pack, а не поверх уже активированных базовых адаптеров. Адреса сервисов, корпуса документов, история, маршруты executor и ключи из другого профиля не читаются.
 
 **Состав не равен активации.** Учтены 95 регистраций; 63 поставляет host. Из 32 остальных три (`omh`, `soul-composer`, `workflows`) не входят в автоматическую установку: отдельная проверка полного дерева native community guard дала `caution`. Это консервативное ограничение этой сборки, не доказательство опасности или универсального запрета каталога Hermes. Для остальных 29 обязателен успешный результат штатного PM с точной ревизией; ошибки установки не считаются исключениями политики. Из 90 исходных имён навыков 89 были видимы. Это инвентарь, а не число установок: из 61 проверенного **дополнительного дерева** выбираются 57. Два варианта Superpowers не замещают штатные имена; ещё два дерева (`mlops-model-lifecycle` и Superpowers `systematic-debugging`) получили `caution` и остаются только для чтения.
 
@@ -30,7 +30,7 @@ WB="$HOME/workbench-local"             # новый каталог, его ро�
 python3.14 -I install.py --prefix "$WB" --with-tui --check
 python3.14 -I install.py --prefix "$WB" --with-tui
 "$WB/workbench" config get plugins.enabled --json  # memory-bank и llm-wiki
-"$WB/workbench" skin list                          # * claude-graphite
+"$WB/workbench" skin list                          # * violet-nebula
 "$WB/workbench" --tui
 ```
 

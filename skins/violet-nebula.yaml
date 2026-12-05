@@ -1,0 +1,38 @@
+name: violet-nebula
+description: Violet nebula — lavender accent on deep space blue-black
+colors:
+  background: '#0B0F1A'
+  ui_accent: '#A78BFA'
+  banner_accent: '#A78BFA'
+  ui_tool: '#22D3EE'
+  ui_thinking: '#9CA3AF'
+  banner_title: '#C4B5FD'
+  banner_text: '#EDE9FE'
+  ui_text: '#EDE9FE'
+  ui_label: '#DDD6FE'
+  banner_dim: '#8B8AA8'
+  banner_border: '#2A2350'
+  ui_border: '#2A2350'
+  ui_ok: '#4ADE80'
+  ui_warn: '#FBBF24'
+  ui_error: '#F87171'
+  prompt: '#C4B5FD'
+  input_rule: '#A78BFA'
+  response_border: '#7DD3FC'
+  status_bar_bg: '#111827'
+  status_bar_text: '#E5E7EB'
+  status_bar_good: '#4ADE80'
+  status_bar_warn: '#FBBF24'
+  status_bar_critical: '#F87171'
+  session_label: '#A78BFA'
+  session_border: '#2A2350'
+  syntax_string: '#86EFAC'
+  syntax_number: '#F0ABFC'
+  syntax_keyword: '#A78BFA'
+  syntax_comment: '#6B7280'
+  diff_added: '#4ADE80'
+  diff_removed: '#F87171'
+branding:
+  agent_name: Hermes Agent
+  prompt_symbol: ❯
+tool_prefix: ┊
