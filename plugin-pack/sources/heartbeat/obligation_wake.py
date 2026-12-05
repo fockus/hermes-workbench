@@ -90,12 +90,6 @@ def run_due(ledger: Ledger, profile: str, now: float, *, current: Callable[[Obli
                 ledger.transition(reserved, "needs_review", now)
 
 
-def notices(ledger: Ledger, now: float):
-    for item in ledger.notices(now):
-        if ledger.transition(item, "notified", now):
-            yield item
-
-
 def _busy(runner, item, *, starting=False):
     from tools.approval import has_blocking_approval
     from tools.async_delegation import has_live_for_session
@@ -131,13 +125,16 @@ def gateway_dispatch(ctx, host, profile: str, now: float):
     if authority_for_home(host[0], ctx._manager.home_path) is None:
         return
 
+    from .obligation_notices import schedule
     from .obligation_review import evaluate
 
     with _plugin_home_scope(ctx._manager.home_path):
-        run_due(ledger(), profile, now, marked=True,
+        db = ledger()
+        run_due(db, profile, now, marked=True,
                 current=lambda item: _current(ctx, host, item),
                 busy=lambda item: _busy(host[0], item), evaluate=lambda item: evaluate(ctx, allowed, item, now=now),
                 inject=lambda item, text: ctx.inject_message(content=text, session_key=item.owner.route))
+        schedule(ctx, host, profile, db)
 
 
 def stopped(ctx, *, session_key='', invalidation_reason='', **_):

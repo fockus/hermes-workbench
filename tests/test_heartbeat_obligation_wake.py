@@ -22,7 +22,7 @@ class Wake(unittest.TestCase):
         from heartbeat.obligation_store import Ledger, Owner
 
         self.wake = wake
-        self.sent, self.notices, self.reviews = [], [], []
+        self.sent, self.reviews = [], []
         self.ledger = Ledger(Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))) / "heartbeat.db")
         self.owner = Owner("default", "route", "session", "42")
         self.item = self.ledger.register(owner=self.owner, source="message", slot="test", now=100,
@@ -45,7 +45,7 @@ class Wake(unittest.TestCase):
         self.wake.run_due(self.ledger, self.owner.profile, now, current=lambda item: self.owner_live,
                           busy=lambda item: self.busy, evaluate=evaluate,
                           inject=lambda item, text: self.sent.append((item, text)) or True, marked=True)
-        self.notices.extend(item.id for item in self.wake.notices(self.ledger, now))
+        self.notices = [item.id for item in self.ledger.notices(self.owner, now)]
 
     def start(self, owner, text, now):
         return self.wake.start(self.ledger, owner, text, now, current=lambda item: self.owner_live and not self.busy)

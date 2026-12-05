@@ -19,7 +19,9 @@ STATES = {
     "checking": {"open", "candidate", "done", "waiting_human", "cancelled", "reserved", "needs_review"},
     "reserved": {"open", "done", "waiting_human", "cancelled", "needs_review"},
     "waiting_human": {"open", "done", "cancelled"},
-    "needs_review": {"notified", "done", "cancelled"},
+    "needs_review": {"notice_sending", "done", "cancelled"},
+    "notice_sending": {"needs_review", "notified", "notice_uncertain", "cancelled"},
+    "notice_uncertain": {"done", "cancelled"},
 }
 
 _SCHEMA = """
@@ -82,10 +84,10 @@ class Ledger:
         self._ready = False
 
     @contextlib.contextmanager
-    def _connect(self):
+    def _connect(self, *, timeout: float = 5):
         if not self._ready:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+        with contextlib.closing(sqlite3.connect(self.path, timeout=timeout)) as conn, conn:
             conn.row_factory = sqlite3.Row
             if not self._ready:
                 conn.executescript(_SCHEMA)
@@ -148,12 +150,13 @@ class Ledger:
                                 "ORDER BY due,id LIMIT 16", (profile, now, int(marked))).fetchall()
         return [_decode(row) for row in rows]
 
-    def notices(self, now: float) -> list[Obligation]:
+    def notices(self, owner: Owner, now: float) -> list[Obligation]:
         if not self.path.is_file():
             return []
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM obligations WHERE state='needs_review' AND due <= ? "
-                                "ORDER BY due,id LIMIT 16", (now,)).fetchall()
+            rows = conn.execute("SELECT * FROM obligations WHERE profile=? AND route=? AND session=? AND actor=? "
+                                "AND state='needs_review' AND due<=? ORDER BY due,id LIMIT 1",
+                                (owner.profile, owner.route, owner.session, owner.actor, now)).fetchall()
         return [_decode(row) for row in rows]
 
     def cancel_session(self, profile: str, route: str, session: str) -> None:
@@ -180,22 +183,22 @@ class Ledger:
                 conn.execute("UPDATE obligations SET due=?,queued=0 WHERE id=? AND version=? AND state='open' AND due<?",
                              (now + INTERVAL, key, version, now + INTERVAL))
 
-    def get(self, key: str) -> Obligation | None:
+    def get(self, key: str, *, timeout: float = 5) -> Obligation | None:
         if not self.path.is_file():
             return None
-        with self._connect() as conn:
+        with self._connect(timeout=timeout) as conn:
             row = conn.execute("SELECT * FROM obligations WHERE id = ?", (key,)).fetchone()
         return _decode(row) if row is not None else None
 
     def transition(self, item: Obligation, state: str, now: float, *, increment: bool = False,
-                   evidence: tuple[str, ...] = ()) -> Obligation | None:
+                   evidence: tuple[str, ...] = (), timeout: float = 5) -> Obligation | None:
         if state not in STATES.get(item.state, set()) or (increment and (item.state, state) != ("reserved", "open")):
             raise ValueError("invalid obligation transition")
         wait = WAKE_EXPIRY if state in {"checking", "reserved"} else 0 if state == "needs_review" else INTERVAL
         proofs = tuple(ref for ref in item.evidence if ref.startswith("approval:"))
         updated = replace(item, state=state, version=item.version + 1, attempts=item.attempts + int(increment),
                           due=now + wait, evidence=tuple(dict.fromkeys(proofs + (evidence or item.evidence))))
-        with self._connect() as conn:
+        with self._connect(timeout=timeout) as conn:
             changed = conn.execute("UPDATE obligations SET state=?,version=?,attempts=?,due=?,evidence=?,queued=0 "
                                    "WHERE id=? AND version=? AND state=? AND due=?",
                                    (updated.state, updated.version, updated.attempts, updated.due,

@@ -123,13 +123,8 @@ def _pass(ctx, ports: Ports, state: Path) -> list[str]:
     lines.extend(ports.deliver(tick))
     lines.extend(escalation.notifications(tick))
     from .obligation_store import Ledger
-    from .obligation_wake import notices
 
-    obligations = Ledger(tick.store.path)
-    obligations.mark_due(tick.now)
-    if obligations.notices(tick.now) and not questions.quiet(tick, tick.now):
-        lines.extend(f"Обязательство {item.id}: требуется ручная проверка; автоматических попыток больше нет."
-                     for item in notices(obligations, tick.now))
+    Ledger(tick.store.path).mark_due(tick.now)
     return lines
 
 
