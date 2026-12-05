@@ -299,7 +299,7 @@ def full_config(dest, ui):
     config = {'skills': {'external_dirs': [str(dest/'profile/external-skills')]},
               'plugins': {'enabled': [], 'disabled': []}}
     if ui:
-        config['display'] = {'skin': 'claude-graphite'}
+        config['display'] = {'skin': 'claude-graphite', 'tui_statusbar': 'bottom'}
     with (dest/'profile/config.yaml').open('x') as out:
         json.dump(config, out, indent=2)
 

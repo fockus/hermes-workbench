@@ -45,6 +45,7 @@ class FullProfile(unittest.TestCase):
             self.assertEqual(c['skills']['external_dirs'], [str(root/'profile/external-skills')])
             self.assertFalse(c['plugins']['enabled'])
             self.assertEqual(c['display']['skin'], 'claude-graphite')
+            self.assertEqual(c['display']['tui_statusbar'], 'bottom')
             launch = BASE['copy_launcher'](root, 'workbench')
             probe = root/'venv/bin/hermes'
             probe.write_text('#!/bin/sh\n/usr/bin/env\nprintf "args=%s\\n" "$*"\n')
