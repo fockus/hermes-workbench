@@ -1,0 +1,3295 @@
+diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
+index 3dbb93372dff8eb85a98fceabf7e25b3022ac097..ab940f4c3d4e0effddb9aaf6f55b8f7f156e6431 100644
+--- a/agent/chat_completion_helpers.py
++++ b/agent/chat_completion_helpers.py
+@@ -2636,10 +2636,11 @@ class _StreamingCall(StreamingWaitMonitor):
+     State shared between the request worker and the poll-loop monitor (heartbeat,
+     stale kill, interrupt abort) lives on the instance, mutated from both threads."""
+ 
+-    def __init__(self, agent, api_kwargs: dict, on_first_delta):
++    def __init__(self, agent, api_kwargs: dict, on_first_delta, *, defer_stream_retry: bool = False):
+         self.agent = agent
+         self.api_kwargs = api_kwargs
+         self.on_first_delta = on_first_delta
++        self._defer_stream_retry = defer_stream_retry
+         self.worker = None  # request thread; None in inline mode
+         self.result = {"response": None, "error": None, "partial_tool_names": []}
+         self.clients = _RequestClientRegistry(agent)
+@@ -3507,6 +3508,12 @@ class _StreamingCall(StreamingWaitMonitor):
+             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
+             return False
+         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
++        if self._defer_stream_retry:
++            # Only the turn loop can rebuild the live tool surface. Do not reopen or
++            # probe with this payload; preserve the normal partial-delivery decision.
++            self._forget_invisible_deltas(e)
++            self.result["error"] = e
++            return False
+         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))
+         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
+         # anthropic.APIConnectionError: the Anthropic SDK wraps connect/read drops
+@@ -3910,7 +3917,9 @@ class _StreamingCall(StreamingWaitMonitor):
+         return response
+ 
+ 
+-def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):
++def interruptible_streaming_api_call(
++    agent, api_kwargs: dict, *, on_first_delta=None, defer_stream_retry: bool = False,
++):
+     """Streaming variant of _interruptible_api_call: fires the delta callbacks per
+     text token (tool-call turns suppress them) and returns a SimpleNamespace in
+     the non-streaming response shape. codex_responses delegates to the already-
+@@ -3923,6 +3932,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
+         return _BedrockStream(agent, api_kwargs, on_first_delta).run()
+     # Cross-turn stale-stream circuit breaker (see ``_stale_streak()``).
+     _check_stale_giveup(agent)
++    if defer_stream_retry:
++        return _StreamingCall(agent, api_kwargs, on_first_delta, defer_stream_retry=True).run()
+     return _StreamingCall(agent, api_kwargs, on_first_delta).run()
+ 
+ 
+diff --git a/agent/codex_runtime.py b/agent/codex_runtime.py
+index 14116375ec638970885fae436dc28a19e957692c..33cddbca10d484fb1667efb460e7dfcaec14c7a9 100644
+--- a/agent/codex_runtime.py
++++ b/agent/codex_runtime.py
+@@ -11,7 +11,8 @@ import logging
+ import os
+ import threading
+ import time
+-from contextlib import suppress
++from collections.abc import Iterator
++from contextlib import contextmanager, suppress
+ from types import SimpleNamespace
+ from typing import Any, Callable, Dict, List
+ 
+@@ -30,9 +31,23 @@ _codex_watchdog_state_var: contextvars.ContextVar[Any | None] = contextvars.Cont
+     "codex_watchdog_state", default=None
+ )
+ 
++_defer_stream_retry: contextvars.ContextVar[bool] = contextvars.ContextVar(
++    "codex_defer_stream_retry", default=False
++)
++
+ _DEFAULT_STREAM_DRAIN_TIMEOUT = 2.0
+ 
+ 
++@contextmanager
++def defer_codex_stream_retry() -> Iterator[None]:
++    """Let the turn retry rebuild the live tool surface instead of replaying it."""
++    token = _defer_stream_retry.set(True)
++    try:
++        yield
++    finally:
++        _defer_stream_retry.reset(token)
++
++
+ def _stream_drain_timeout() -> float:
+     """``agent.stream_drain_timeout`` (seconds) — how long the post-terminal SSE drain may block.
+ 
+@@ -1242,7 +1257,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
+     from agent import relay_llm
+     transport_errors = (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ReadError, _httpx.ConnectError, ConnectionError)
+     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
+-    max_stream_retries, model = 1, api_kwargs.get("model")
++    max_stream_retries = 0 if _defer_stream_retry.get() else 1
++    model = api_kwargs.get("model")
+     # Accumulate streamed text so callers / compat shims can read it.
+     agent._codex_streamed_text_parts: list = []
+     # Retirement token for THIS request (installed by ``interruptible_api_call``). A watchdog that kills the
+@@ -1521,6 +1537,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
+ 
+ __all__ = [
+     "_consume_codex_event_stream",
++    "defer_codex_stream_retry",
+     "make_codex_app_server_event_bridge",
+     "run_codex_app_server_turn",
+     "run_codex_stream",
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 0c2e904a691ff8b1b444a31a97c29b86625d531d..27f2a95fa320eb04d4ffa0548011355f2178a042 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1509,6 +1509,7 @@ class _LoopState:
+     api_request_id: Any = None
+     _original_api_kwargs: Any = None
+     _llm_middleware_trace: Any = None
++    _request_has_live_tool_surface: bool = False
+     api_duration: Any = None
+     assistant_message: Any = None
+ 
+diff --git a/agent/nested_read_result.py b/agent/nested_read_result.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..20aa38c232404be479dfef732713ec0252c444ed
+--- /dev/null
++++ b/agent/nested_read_result.py
+@@ -0,0 +1,80 @@
++"""Private native page snapshot and delivery budget for bounded nested reads."""
++
++from __future__ import annotations
++
++import json
++from dataclasses import dataclass
++from typing import Any
++
++from tools.registry import tool_error
++
++_MAX_READ_PAGE_BYTES = 65_536
++_PAGE_FIELDS = {"text", "content", "next_offset"}
++_INVALID_PAGE = "Bounded script reads require a complete native UTF-8 page."
++
++
++def _read_payload(result: Any) -> dict[str, Any] | None:
++    try:
++        payload = json.loads(result) if isinstance(result, str) else result
++    except (ValueError, RecursionError):
++        return None
++    if type(payload) is not dict:
++        return None
++    # Middleware may return a mutable dict. Validate and serialize the same snapshot.
++    page = payload.copy()
++    return page if all(type(key) is str for key in page) else None
++
++
++@dataclass(frozen=True)
++class _ReadPage:
++    text: str
++    next_offset: int | None  # None represents an absent key, never a JSON null.
++
++    @classmethod
++    def from_payload(cls, page: dict[str, Any]) -> _ReadPage | None:
++        text, offset = page.get("text"), page.get("next_offset")
++        if (type(text) is not str or type(page.get("_warning", "")) is not str
++                or page.keys() - {"text", "next_offset", "_warning"}):
++            return None
++        if "next_offset" in page and (type(offset) is not int or offset < 1):
++            return None
++        return cls(text, offset)
++
++    @classmethod
++    def from_result(cls, result: str | dict) -> _ReadPage | None:
++        page = _read_payload(result)
++        return cls.from_payload(page) if page is not None else None
++
++
++@dataclass
++class _ReadBudget:
++    remaining: int = 1_048_576
++
++    def deliver(self, result: Any, native_page: _ReadPage | None) -> str:
++        """Debit only a validated final wire page that preserves the native read."""
++        page = _read_payload(result)
++        if page is None:
++            return tool_error(_INVALID_PAGE)
++        if (isinstance(page.get("error"), str) and page["error"]) or page.get("success") is False:
++            if _PAGE_FIELDS & page.keys():
++                return tool_error(_INVALID_PAGE)
++            try:
++                return json.dumps(page, ensure_ascii=False)
++            except (TypeError, ValueError, RecursionError):
++                return tool_error(_INVALID_PAGE)
++        delivered = _ReadPage.from_payload(page)
++        if delivered is None:
++            return tool_error(_INVALID_PAGE)
++        text = delivered.text
++        limit = min(_MAX_READ_PAGE_BYTES, self.remaining)
++        try:
++            size = len(text.encode("utf-8")) if len(text) <= limit else len(text)
++        except UnicodeEncodeError:
++            return tool_error(_INVALID_PAGE)
++        if size > limit:
++            return tool_error(f"Read budget: page exceeds {limit} UTF-8 bytes; lower limit.")
++        if delivered != native_page:
++            return tool_error("Bounded script read result does not match the native UTF-8 page.")
++        wire = json.dumps(page, ensure_ascii=False)
++        self.remaining -= size
++        return wire
+diff --git a/agent/nested_tool_authority.py b/agent/nested_tool_authority.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d0d7e38afac29c893f8df06dc202cbdaa69d587
+--- /dev/null
++++ b/agent/nested_tool_authority.py
+@@ -0,0 +1,301 @@
++"""Private handoff from the agent executor to the exact registry handler it runs."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import threading
++import time
++from contextlib import contextmanager, nullcontext
++from contextvars import ContextVar
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING, Any, Callable
++from uuid import uuid4
++from weakref import ReferenceType
++
++from agent.inline_tool_executors import tool_hook_ids
++from agent.nested_read_result import _MAX_READ_PAGE_BYTES, _ReadBudget, _ReadPage
++from hermes_scope import current_scope
++from tools.approval_context import _approval_tool_call_id
++from tools.file_tools_read_tracking import bounded_script_read
++from tools.interrupt import is_interrupted, is_thread_interrupted
++from tools.registry import _bound_error_text, current_session_tool_scope, registry, tool_error
++
++logger = logging.getLogger(__name__)
++
++if TYPE_CHECKING:
++    from hermes_cli.plugins_context import PluginContext
++    from hermes_cli.plugins_ledger import PluginRegistration
++    from tools.registry import ToolEntry
++
++
++@dataclass(frozen=True)
++class _ToolOwner:
++    context: ReferenceType[PluginContext]
++    handle: ReferenceType[PluginRegistration]
++    scope: str
++
++
++@dataclass
++class _RegistryExecution:
++    agent: Any
++    ids: dict[str, str]
++    name: str
++    entry: ToolEntry | None
++    profile: str
++    scope: Any
++    session_scope: Any
++    worker: int
++    veto: Callable[[ToolEntry | None], str | None] | None
++    open: bool = True
++    claimed: bool = False
++    _started: bool = field(default=False, init=False)
++    _native_read_page: _ReadPage | None = field(default=None, init=False, repr=False)
++    read_budget: _ReadBudget = field(default_factory=_ReadBudget)
++    read_limit: int | None = None
++
++    def capture_read_page(self, result: str | dict) -> None:
++        if self._started and self.read_limit is not None:
++            self._native_read_page = _ReadPage.from_result(result)
++
++    def live(self) -> bool:
++        return (
++            self.open
++            and self.profile == registry.current_scope_key()
++            and self.scope is current_scope()
++            and self.session_scope == current_session_tool_scope()
++            and self.ids == tool_hook_ids(self.agent, self.ids["task_id"], self.ids["tool_call_id"])
++            and not self.agent._interrupt_requested
++            and not is_interrupted()
++            and not is_thread_interrupted(self.worker)
++        )
++
++
++@dataclass
++class _HandlerAuthority:
++    execution: _RegistryExecution
++    thread: int
++    task: asyncio.Task | None
++    open: bool = True
++
++    def owned_by(self, context: PluginContext) -> bool:
++        execution = self.execution
++        entry = execution.entry
++        owner = entry._nested_owner if entry is not None else None
++        if not self.open or owner is None or owner.context() is not context:
++            return False
++        handle = owner.handle()
++        return (
++            handle is not None and handle.active
++            and owner.scope == execution.profile == context._manager.scope_key
++            and not context._load_abandoned
++            and execution.live()
++            and registry.get_entry(execution.name) is entry
++            and registry.snapshot_registration(execution.name, scope=owner.scope) is entry
++        )
++
++
++_pending: ContextVar[_RegistryExecution | None] = ContextVar("nested_registry_execution", default=None)
++_active: ContextVar[_HandlerAuthority | None] = ContextVar("nested_handler_authority", default=None)
++
++
++def _current_task() -> asyncio.Task | None:
++    try:
++        return asyncio.current_task()
++    except RuntimeError:  # no event loop on this worker
++        return None
++
++
++def _calling_authority(context: PluginContext) -> _HandlerAuthority | None:
++    authority = _active.get()
++    # Copied contexts on other threads/tasks do not carry the handler's authority
++    # (or, on arbitrary threads, its thread-local approval and whitelist gates).
++    if (authority is not None and authority.thread == threading.get_ident()
++            and authority.task is _current_task() and authority.owned_by(context)):
++        return authority
++    return None
++
++
++@contextmanager
++def _without_handler_authority():
++    token = _active.set(None)
++    try:
++        yield
++    finally:
++        _active.reset(token)
++
++
++@contextmanager
++def _bind_registry_execution(agent, ref, *, entry, veto=None, read_budget: _ReadBudget | None = None):
++    execution = _RegistryExecution(
++        agent, tool_hook_ids(agent, ref.task_id, ref.call_id), ref.name, entry,
++        registry.current_scope_key(), current_scope(), current_session_tool_scope(), threading.get_ident(), veto,
++        read_budget=read_budget if read_budget is not None else _ReadBudget(),
++        read_limit=min(_MAX_READ_PAGE_BYTES, read_budget.remaining)
++        if read_budget is not None and ref.name == "read_file" else None,
++    )
++    token = _pending.set(execution)
++    try:
++        yield execution
++    finally:
++        execution.open = False  # revoke even in a copied Context
++        _pending.reset(token)
++
++
++def _claim_registry_execution(dispatch_registry, name, scope):
++    execution = _pending.get()
++    if (execution is None or not execution.open or execution.claimed or scope is not None
++            or dispatch_registry is not registry or execution.name != name):
++        return None
++    call_id = execution.ids["tool_call_id"]
++    # The stock model_tools route binds this exact object only around execution,
++    # after ACP approval. A direct registry dispatch never establishes that binding.
++    if not call_id or _approval_tool_call_id.get() is not call_id:
++        return None
++    execution.claimed = True
++    return execution
++
++
++@contextmanager
++def _registry_handler_authority(execution, entry):
++    matching = execution if execution is not None and execution.entry is entry else None
++    authority = None
++    if matching is not None and entry._nested_owner is not None:
++        authority = _HandlerAuthority(matching, threading.get_ident(), _current_task())
++    token = _active.set(authority)
++    try:
++        read_limit = matching.read_limit if matching is not None else None
++        with bounded_script_read(read_limit) if read_limit is not None else nullcontext():
++            # This scope starts only at the vetted handler, after validation and vetoes.
++            if matching is not None:
++                matching._started = True
++            yield
++    finally:
++        if authority is not None:
++            authority.open = False  # context copies share this lease, not its ContextVar slot
++        _active.reset(token)
++
++
++def _dispatch_nested_tool(context: PluginContext, name: str, arguments: dict[str, Any]) -> str:
++    """Admit an exact local target and run it without publishing a transcript slot."""
++    authority = _calling_authority(context)
++    if authority is None:
++        return tool_error("Nested tool dispatch requires this plugin's live agent tool handler")
++    if not isinstance(name, str) or not name or not isinstance(arguments, dict):
++        return tool_error("Nested tool dispatch requires an exact name and a JSON object of arguments")
++
++    import model_tools
++    from agent.display import _detect_tool_failure
++    from agent.inline_tool_executors import pre_registry_route
++    from agent.tool_executor import _ToolCallRef, _blocked_tool_result, _run_agent_tool_execution_middleware
++    from agent.terminal_approval_batch import _slot
++    from hermes_cli.lifecycle import _bind_nested_tool_notification
++    from hermes_cli.observability.shared_metrics_harness import record_guardrail_warnings
++    from hermes_cli.plugins_tool_policy import project_tool_names
++    from tools.arg_coercion import coerce_tool_args
++    from tools.hosted_tool_policy import hosted_tool_refusal
++    from tools.mcp_tool_schema import MCP_TOOL_NAME_PREFIX
++    from tools.tool_search import session_tool_names
++    from toolsets import agent_tool_surface
++    from utils import safe_json_loads
++
++    parent = authority.execution
++    agent = parent.agent
++    entry = registry.get_entry(name)
++    unavailable = f"Tool '{name}' is not available for nested dispatch in this session"
++    stale = "Nested tool dispatch no longer has live parent authority"
++    open_call = True
++
++    def _veto(actual_entry: ToolEntry | None) -> str | None:
++        if not open_call or not authority.owned_by(context):
++            return stale
++        if name == "read_file" and parent.read_budget.remaining == 0:
++            return "Read budget exhausted for this script execution."
++        if (entry is None or actual_entry is not entry or name in {"execute_code", "cronjob_manage"}
++                or name.startswith(MCP_TOOL_NAME_PREFIX) or hosted_tool_refusal(name)
++                or pre_registry_route(name, agent) is not None):
++            return unavailable
++        try:
++            catalog = agent_tool_surface(
++                agent, model_tools.resolve_live_tool_catalog(agent.enabled_toolsets, agent.disabled_toolsets),
++            )
++            allowed = project_tool_names(parent.ids["session_id"], session_tool_names(catalog), scope=parent.profile)
++        except Exception:
++            logger.debug("Nested tool catalog could not be resolved", exc_info=True)
++            return unavailable
++        if name not in allowed or registry.get_entry(name) is not entry:
++            return unavailable
++        return None if open_call and authority.owned_by(context) else stale
++
++    started = time.monotonic()
++    ref = _ToolCallRef(name, arguments, parent.ids["task_id"], f"nested_{uuid4().hex}", [])
++
++    def _report_refusal(blocked_ref: _ToolCallRef, refusal: str) -> str:
++        return _blocked_tool_result(
++            agent, blocked_ref,
++            block_body={"error": refusal}, block_error_type="nested_dispatch_refused", guardrail_decision=None,
++        )
++
++    started_args: dict[str, Any] | None = None
++    native_read_page: _ReadPage | None = None
++
++    def _execute(next_args):
++        nonlocal started_args, native_read_page
++        # Request/execution middleware can wait or hand off. Never use a worker
++        # that could have lost the parent's thread-local whitelist/approval gates.
++        refusal = stale if threading.get_ident() != authority.thread else _veto(registry.get_entry(name))
++        if refusal:
++            return _report_refusal(_ToolCallRef(name, next_args, ref.task_id, ref.call_id, ref.trace), refusal)
++        # Snapshot the effective args using the same coercion as the stock route.
++        final_args = coerce_tool_args(name, dict(next_args))
++        with _bind_registry_execution(agent, ref, entry=entry, veto=_veto, read_budget=parent.read_budget) as execution:
++            result = model_tools.handle_function_call(
++                name, next_args,
++                task_id=parent.ids["task_id"],
++                tool_call_id=ref.call_id,
++                session_id=parent.ids["session_id"],
++                conversation_id=parent.ids["conversation_id"],
++                turn_id=parent.ids["turn_id"],
++                api_request_id=parent.ids["api_request_id"],
++                skip_pre_tool_call_hook=True, skip_tool_request_middleware=True, skip_tool_execution_middleware=True,
++                tool_request_middleware_trace=ref.trace,
++            )
++        if execution._started:
++            started_args = final_args
++            native_read_page = execution._native_read_page
++        return result
++
++    # Never lend the parent's authority to policy callbacks or middleware, or
++    # its prepared terminal approval slot to a different tool call.
++    with _without_handler_authority(), model_tools.suppress_post_tool_call_hook(False), _bind_nested_tool_notification(
++        name, tool_hook_ids(agent, ref.task_id, ref.call_id), parent_name=parent.name, parent_ids=parent.ids,
++    ):
++        slot_token = _slot.set(None)
++        try:
++            if refusal := _veto(entry):
++                return _report_refusal(ref, _bound_error_text(refusal))
++            ref.args = coerce_tool_args(name, dict(arguments))
++            managed = _run_agent_tool_execution_middleware(agent, **ref.middleware_kwargs(), execute=_execute)
++            if not managed.blocked and not managed.dispatched:
++                ref.args = managed.args
++                ref.emit_post(agent, managed.result, duration_ms=int((time.monotonic() - started) * 1000))
++        finally:
++            open_call = False
++            _slot.reset(slot_token)
++    result = managed.result
++    if name == "read_file":
++        wire = parent.read_budget.deliver(result, native_read_page)
++    else:
++        wire = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
++    if started_args is not None and not managed.blocked and parent.live():
++        # Some handlers perform their own approval or cancellation checks.
++        outcome = safe_json_loads(wire)
++        status = outcome.get("status") if isinstance(outcome, dict) else None
++        if status not in ("blocked", "denied", "approval_required", "pending_approval", "cancelled", "interrupted"):
++            failed, _ = _detect_tool_failure(name, wire)
++            decision = agent._tool_guardrails.after_call(name, started_args, wire, failed=failed)
++            record_guardrail_warnings(agent, decision, None)
++            if decision.should_halt:
++                agent._set_tool_guardrail_halt(decision)
++    return wire
+diff --git a/agent/request_tool_hints.py b/agent/request_tool_hints.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f117cd91549a51a395afb2e933ec4b0f3e7bdfb
+--- /dev/null
++++ b/agent/request_tool_hints.py
+@@ -0,0 +1,121 @@
++"""Decorate a serialized turn request, never the retry input or session prompt."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from hermes_cli.plugins_tool_policy import has_tool_hints, tool_hint_suffix
++
++
++def _declaration_names(tools: Any, *, mode: str) -> set[str]:
++    if not isinstance(tools, list):
++        return set()
++    names = set()
++    for tool in tools:
++        if not isinstance(tool, dict) or tool.get("defer_loading"):
++            continue
++        if mode == "chat_completions":
++            spec = tool.get("function") if tool.get("type") == "function" else None
++        elif mode == "codex_responses":
++            spec = tool if tool.get("type") == "function" else None
++        elif mode == "anthropic_messages":
++            spec = tool if isinstance(tool.get("input_schema"), dict) else None
++        else:  # Bedrock Converse; cachePoint entries carry no toolSpec.
++            spec = tool.get("toolSpec")
++        if isinstance(spec, dict) and not spec.get("defer_loading"):
++            name = spec.get("name")
++            if isinstance(name, str) and tool.get("name", name) == name:
++                names.add(name)
++    return names
++
++
++def _append_text(content: Any, suffix: str, *, part_type: str | None) -> str | list | None:
++    if isinstance(content, str) and content:
++        return content + suffix
++    if isinstance(content, list) and content:
++        part = {"type": part_type, "text": suffix} if part_type else {"text": suffix}
++        return [*content, part]
++    return None
++
++
++def _append_to_message(
++    rows: Any, suffix: str, *, part_type: str, responses: bool = False,
++) -> list | None:
++    if not isinstance(rows, list):
++        return None
++    for i, row in enumerate(rows):
++        if not isinstance(row, dict):
++            return None
++        # Responses puts the developer prompt after native compaction checkpoints.
++        if responses and row.get("type") == "compaction":
++            continue
++        if row.get("role") not in (("developer",) if responses else ("system", "developer")):
++            return None
++        if "cache_control" in row:
++            return None  # Cannot append without moving this message-level boundary.
++        content = _append_text(row.get("content"), suffix, part_type=part_type)
++        return [*rows[:i], {**row, "content": content}, *rows[i + 1:]] if content is not None else None
++    return None
++
++
++def _copy_with_suffix(payload: dict[str, Any], suffix: str, *, mode: str) -> dict[str, Any]:
++    if mode == "chat_completions":
++        key = "messages"
++        value = _append_to_message(payload.get(key), suffix, part_type="text")
++    elif mode == "codex_responses":
++        key = "input"
++        value = _append_to_message(payload.get(key), suffix, part_type="input_text", responses=True)
++        if value is None:
++            key = "instructions"
++            value = _append_text(payload.get(key), suffix, part_type=None)
++    else:
++        key = "system"
++        value = _append_text(payload.get(key), suffix, part_type="text" if mode == "anthropic_messages" else None)
++    return {**payload, key: value} if value is not None else payload
++
++
++def _preserves_wire_request(agent: Any) -> bool:
++    from agent.relay_runtime import get_runtime
++    from hermes_cli.middleware import LLM_EXECUTION_MIDDLEWARE
++    from hermes_cli.plugins import has_middleware
++
++    # These layers can replace the tool declarations after request assembly.
++    runtime = get_runtime(create=False)
++    if (runtime is not None and runtime.managed_execution_enabled()) or has_middleware(LLM_EXECUTION_MIDDLEWARE):
++        return False
++    if agent.api_mode in ("chat_completions", "codex_responses"):
++        from openai import OpenAI
++
++        # MoA, native Gemini and process/provider-supplied shims may re-plan tools.
++        return type(agent.client) is OpenAI
++    # OAuth renames the tools and rewrites their names in system prose.
++    return agent.api_mode == "bedrock_converse" or not agent._is_anthropic_oauth
++
++
++def apply_request_tool_hints(
++    agent: Any, payload: dict[str, Any], projected_tools: Any, *, scope: str,
++) -> dict[str, Any]:
++    """Append only for exact names surviving both live projection and wire conversion."""
++    if not has_tool_hints(scope=scope) or agent.provider == "moa":
++        return payload
++    mode = agent.api_mode
++    if mode not in ("chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"):
++        return payload
++    extra = payload.get("extra_body")
++    # SDK extras can override the serialized declarations or prompt.
++    if isinstance(extra, dict) and extra.keys() & {"tools", "tool_choice", "messages", "input", "instructions", "system"}:
++        return payload
++    choice = payload.get("tool_choice")
++    if choice == "none" or (isinstance(choice, dict) and choice.get("type") in ("none", "allowed_tools")):
++        return payload
++    wire_tools = payload.get("tools")
++    if mode == "bedrock_converse":
++        config = payload.get("toolConfig")
++        wire_tools = config.get("tools") if isinstance(config, dict) else None
++    names = _declaration_names(projected_tools, mode="chat_completions") & _declaration_names(wire_tools, mode=mode)
++    suffix = tool_hint_suffix(names, scope=scope)
++    if not suffix or not _preserves_wire_request(agent):
++        return payload
++    if agent._force_ascii_payload:
++        suffix = suffix.encode("ascii", errors="ignore").decode("ascii")
++    return _copy_with_suffix(payload, suffix, mode=mode) if suffix.strip() else payload
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index bcc8a4b1906739f0a2903a960c886e2171cb5dfe..2b028b996202aba58e051b23f3cd427754ed2357 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -45,6 +45,7 @@ from agent.inline_tool_executors import (
+     emit_terminal_post_tool_call,
+     is_context_engine_tool,
+     is_memory_provider_tool,
++    pre_registry_route,
+     tool_hook_ids,
+ )
+ from agent.message_metadata import stamp_data_use
+@@ -367,23 +368,16 @@ def _append_skipped_tool_results(
+ 
+ 
+ def _tool_search_scoped_names(agent) -> frozenset:
+-    """Deferrable tool names the session may invoke via ``tool_call``; the unwrap bypasses
+-    the bridge's scope check in ``model_tools.handle_function_call``, so restricted sessions
+-    validate against this set. Read through the ``get_tool_definitions`` memo on every call
+-    and never copied onto the agent: the memo expires with the check_fn verdicts it was
+-    filtered on, a per-agent copy keyed on registry generation would not, and a recovered
+-    MCP server's tools would stay uncallable for the agent's lifetime."""
++    """Read the bridge's current session grant before bypassing it by unwrapping ``tool_call``."""
+     try:
+-        import model_tools
++        from model_tools import _session_tool_search_catalog
+         from tools import tool_search as _ts
+-    except Exception:
+-        return frozenset()
+-    try:
+-        return _ts.scoped_deferrable_names(model_tools.get_tool_definitions(
++
++        return _ts.scoped_deferrable_names(_session_tool_search_catalog(
++            session_id=getattr(agent, "session_id", None),
+             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+             disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+-            quiet_mode=True, skip_tool_search_assembly=True,
+-        ) or [])
++        ))
+     except Exception:
+         return frozenset()
+ 
+@@ -762,6 +756,14 @@ def _dispatch_authorized_once(
+     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
+             bound_form_asker(getattr(agent, "clarify_callback", None)):
+         try:
++            from agent.nested_tool_authority import _bind_registry_execution
++            from tools.registry import registry
++
++            entry = registry.get_entry(ref.name)
++            if (entry is not None and entry._nested_owner is not None
++                    and pre_registry_route(ref.name, agent) is None):
++                with _bind_registry_execution(agent, ref, entry=entry):
++                    return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+             return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+         finally:
+             state.data_use = frozenset(data_use)
+diff --git a/agent/turn_api_call.py b/agent/turn_api_call.py
+index 9761fd9175e136bfd7c2fde3a799f561d8218658..fde4f88efc268d375b33f29384db4fd64821f611 100644
+--- a/agent/turn_api_call.py
++++ b/agent/turn_api_call.py
+@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
+ 
+ from agent.error_classifier import FailoverReason
+ from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
++from agent.codex_runtime import defer_codex_stream_retry
+ from agent.message_metadata import append_message
+ from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
+ from agent.turn_failure_copy import site_copy, stamp_failure
+@@ -73,7 +74,7 @@ def perform_api_call(
+     agent: Any, *, api_kwargs: Any, _original_api_kwargs: Any, _llm_middleware_trace: Any,
+     _moa_prepared_request: Any, _retry: Any, thinking_spinner: Any, retry_count: Any,
+     api_call_count: Any, api_request_id: Any, effective_task_id: Any, turn_id: Any,
+-    interrupted: Any,
++    interrupted: Any, _request_has_live_tool_surface: bool = False,
+ ) -> ApiCallVerdict:
+     """Issue the request (see ``_should_stream`` for the streaming decision)."""
+     response = None
+@@ -99,6 +100,10 @@ def perform_api_call(
+                 sanitize_harmony_tokens=agent._is_codex_backend(),
+             )
+         if _use_streaming:
++            if agent.api_mode == "chat_completions" and _request_has_live_tool_surface:
++                return agent._interruptible_streaming_api_call(
++                    next_api_kwargs, on_first_delta=_stop_spinner, defer_stream_retry=True,
++                )
+             return agent._interruptible_streaming_api_call(
+                 next_api_kwargs, on_first_delta=_stop_spinner
+             )
+@@ -125,6 +130,11 @@ def perform_api_call(
+             defer_logical_completion=True,
+         )
+ 
++    if agent.api_mode == "codex_responses" and _request_has_live_tool_surface:
++        # Enter the scope at the outbound callback, so stock workers copy it
++        # without binding execution middleware itself to the retry policy.
++        _perform_api_call = defer_codex_stream_retry()(_perform_api_call)
++
+     from hermes_cli.middleware import run_llm_execution_middleware
+ 
+     # The ``_model_request_active`` bracket is taken under the redirect lock when one exists,
+diff --git a/agent/turn_api_request.py b/agent/turn_api_request.py
+index f1b1a743ae8a6c142caada554fb6810d52b0681d..20e118be005906bab1d8de6e7fd824d5fbd67cc6 100644
+--- a/agent/turn_api_request.py
++++ b/agent/turn_api_request.py
+@@ -15,6 +15,7 @@ from typing import Any
+ 
+ from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
+ from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming, start_in_flight_prompt_cache_warming
++from agent.request_tool_hints import apply_request_tool_hints
+ from hermes_cli.observability.shared_metrics_efficiency import observe_request_tools
+ from utils import env_var_enabled
+ 
+@@ -23,8 +24,11 @@ logger = logging.getLogger("agent.conversation_loop")
+ 
+ @dataclass
+ class ApiRequestBuild:
+-    """Always ``action == "fallthrough"``; the fields are the request-local values the caller
+-    rebinds for the attempt."""
++    """Always ``action == "fallthrough"``; the fields are the values the caller rebinds.
++
++    With a live projection, ``tools_for_api`` retains the unprojected retry input;
++    ``api_kwargs`` holds the actual provider payload.
++    """
+ 
+     action: str
+     api_messages: Any
+@@ -33,6 +37,7 @@ class ApiRequestBuild:
+     api_kwargs: Any
+     _original_api_kwargs: Any
+     _llm_middleware_trace: Any
++    _request_has_live_tool_surface: bool = False
+ 
+ 
+ def _set_extra_header(api_kwargs: Any, key: str, value: str) -> None:
+@@ -112,6 +117,47 @@ def _fire_pre_api_request_hook(
+         pass
+ 
+ 
++def _project_request_tools(
++    agent: Any, pinned_tools: list[dict[str, Any]], *, scope: str,
++) -> list[dict[str, Any]]:
++    """Project a pinned wire array without changing the agent's tool snapshot."""
++    from hermes_cli.plugins_tool_policy import project_tool_names
++    from tools import tool_search as ts
++    from tools.hosted_tool_policy import hosted_tool_refusal
++
++    named_tools = [(tool, (tool.get("function") or {}).get("name")) for tool in pinned_tools]
++    pinned_names = {name for _, name in named_tools if isinstance(name, str)}
++    bridges = {name for name in pinned_names & ts.BRIDGE_TOOL_NAMES if hosted_tool_refusal(name) is None}
++    catalog = None
++    if bridges:
++        try:
++            from model_tools import resolve_live_tool_catalog
++            from toolsets import agent_tool_surface
++
++            catalog = agent_tool_surface(agent, resolve_live_tool_catalog(agent.enabled_toolsets, agent.disabled_toolsets))
++        except Exception:
++            logger.warning("Could not resolve the live Tool Search catalog; omitting bridge declarations")
++
++    candidates = pinned_names | ts.session_tool_names(catalog or [])
++    allowed = project_tool_names(agent.session_id, candidates, scope=scope)
++    rebuilt = {}
++    if catalog is not None and bridges & allowed:
++        try:
++            cfg = ts.load_config_readonly()
++            context_length = getattr(getattr(agent, "context_compressor", None), "context_length", None)
++            assembly = ts.assemble_tool_defs(
++                [tool for tool in catalog if tool["function"]["name"] in allowed],
++                context_length=context_length, config=cfg,
++            )
++            if assembly.activated:
++                rebuilt = {tool["function"]["name"]: tool for tool in assembly.tool_defs
++                           if tool["function"]["name"] in bridges}
++        except Exception:
++            logger.warning("Could not rebuild Tool Search descriptors; omitting bridge declarations")
++    return [rebuilt[name] if name in ts.BRIDGE_TOOL_NAMES else tool for tool, name in named_tools
++            if name in allowed and (name not in ts.BRIDGE_TOOL_NAMES or name in rebuilt)]
++
++
+ def build_request_payload(
+     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
+     system_message: Any, api_call_count: Any, api_request_id: Any, effective_task_id: Any,
+@@ -121,6 +167,8 @@ def build_request_payload(
+     turn loop's :func:`build_api_request` and off-turn side requests (``ctx.side_question``,
+     which reports through ``pre/post_auxiliary_call``) share it."""
+     from agent.conversation_loop import _redecorate_prompt_cache_for_provider
++    from hermes_cli.plugins_tool_policy import has_tool_policies
++    from tools.registry import registry
+ 
+     # The real request about to go out refreshes the cache entry itself.
+     cancel_prompt_cache_warming(agent, "new request in flight")
+@@ -131,6 +179,12 @@ def build_request_payload(
+     # require reasoning_content — re-apply the echo-back pad (idempotent) and re-render
+     # the prompt-cache decoration for the current provider.
+     agent._reapply_reasoning_echo_for_provider(api_messages)
++    scope = registry.current_scope_key()
++    project = has_tool_policies(scope=scope)
++    retry_tools = tools_for_api
++    if project:
++        pinned_tools = retry_tools if retry_tools is not None else agent.tools
++        tools_for_api = _project_request_tools(agent, pinned_tools or [], scope=scope)
+     api_messages, _moa_prepared_request, tools_for_api = (
+         _redecorate_prompt_cache_for_provider(
+             agent, api_messages, system_message=system_message, moa_prepared=_moa_prepared_request,
+@@ -140,7 +194,7 @@ def build_request_payload(
+     # A model that rejected image content gets text only; history keeps the images.
+     strip_images_for_rejecting_model(agent, api_messages)
+     observe_request_tools(agent, tools_for_api)
+-    if tools_for_api == agent.tools:
++    if not project and tools_for_api == agent.tools:
+         api_kwargs = agent._build_api_kwargs(api_messages)
+     else:
+         api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
+@@ -175,11 +229,17 @@ def build_request_payload(
+         logger.warning("LLM request middleware failed; sending the request unmodified", exc_info=True)
+         _original_api_kwargs = dict(api_kwargs)
+         _llm_middleware_trace = []
++    # Use the declarations after serialization and request middleware, not the agent's
++    # pinned tool names. Copy only the prompt carrier; retries keep the unhinted inputs.
++    outbound = apply_request_tool_hints(agent, api_kwargs, tools_for_api, scope=scope)
+     from agent.prompt_cache_clock import record_attempt_sent
+-    record_attempt_sent(agent, api_kwargs)
++    record_attempt_sent(agent, outbound)
++    # The retry loop rebinds this field as the next attempt's input. Feeding back
++    # the projection would make a denial sticky even after the grant is restored.
+     return ApiRequestBuild(
+-        "fallthrough", api_messages, _moa_prepared_request, tools_for_api, api_kwargs,
+-        _original_api_kwargs, _llm_middleware_trace,
++        "fallthrough", api_messages, _moa_prepared_request, retry_tools if project else tools_for_api,
++        outbound, _original_api_kwargs, _llm_middleware_trace,
++        _request_has_live_tool_surface=project or outbound is not api_kwargs,
+     )
+ 
+ 
+@@ -198,8 +258,9 @@ def build_api_request(
+         tools_for_api=tools_for_api, system_message=system_message, api_call_count=api_call_count,
+         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
+     )
+-    # The request about to go out keeps its own prefix warm while its reply generates.
+-    start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
++    # A cache replay can outlive the tool grant or the registration that supplied its hint.
++    if not built._request_has_live_tool_surface:
++        start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
+     api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
+     _fire_pre_api_request_hook(
+         agent, api_kwargs, api_messages, built._llm_middleware_trace, messages=messages,
+diff --git a/agent/turn_response_check.py b/agent/turn_response_check.py
+index 771ad215616e6cb679f9070af291c6e049c1e93b..a62dd2941874e35ff9b70b8d8f0930c109eb0946 100644
+--- a/agent/turn_response_check.py
++++ b/agent/turn_response_check.py
+@@ -98,6 +98,7 @@ def check_api_response(
+     truncated_tool_call_retries: Any, current_turn_user_idx: Any, api_call_count: Any,
+     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
+     _preflight_compression_blocked: Any, _last_preflight_pressure: Any,
++    _request_has_live_tool_surface: bool = False,
+ ) -> ResponseCheckVerdict:
+     """Verify ``response`` in the original order. The retry buffer is NOT cleared on success
+     (bytes back != usable content); ``_preflight_compression_blocked``/``_last_preflight_pressure``
+@@ -209,7 +210,8 @@ def check_api_response(
+         _last_preflight_pressure = None
+     # Arm a bounded replay (smallest output cap) of THIS request before the clock's guaranteed window
+     # ends, so a tool round longer than the TTL does not turn the next request into a full-price cache write.
+-    start_prompt_cache_warming(agent, api_kwargs, response)
++    if not _request_has_live_tool_surface:
++        start_prompt_cache_warming(agent, api_kwargs, response)
+ 
+     _retry.has_retried_429 = False
+     # Clearing Nous rate-limit state proves the limit reset so other sessions may resume.
+diff --git a/hermes_cli/lifecycle.py b/hermes_cli/lifecycle.py
+index 04c3d918743e6bbac36c0f67d182fdc81ccfed4a..dc6d6825dc93f8a9ad1673e4af080fbaac43ef83 100644
+--- a/hermes_cli/lifecycle.py
++++ b/hermes_cli/lifecycle.py
+@@ -3,11 +3,65 @@
+ from __future__ import annotations
+ 
+ import logging
+-from typing import Any, List
++import threading
++from collections.abc import Iterator, Mapping
++from contextlib import contextmanager
++from contextvars import ContextVar
++from dataclasses import dataclass
++from typing import Any
++
++from hermes_constants import hermes_home_key
++from hermes_scope import Scope, current_scope
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
++@dataclass
++class _NestedToolNotification:
++    tool_name: str
++    ids: dict[str, str]
++    root_id: str
++    profile: str
++    scope: Scope | None
++    thread: int
++    open: bool = True
++
++
++_nested_notification: ContextVar[_NestedToolNotification | None] = ContextVar(
++    "nested_tool_notification", default=None,
++)
++
++
++def _nested_root_id(tool_name: object, ids: Mapping[str, object]) -> str | None:
++    attempt = _nested_notification.get()
++    # The stock hook path keeps the generated call ID object, not just its string value.
++    if (attempt is None or not attempt.open or attempt.thread != threading.get_ident()
++            or ids.get("tool_call_id") is not attempt.ids["tool_call_id"]
++            or tool_name != attempt.tool_name
++            or attempt.scope is not current_scope() or attempt.profile != hermes_home_key()
++            or any(ids.get(key) != value for key, value in attempt.ids.items())):
++        return None
++    return attempt.root_id
++
++
++@contextmanager
++def _bind_nested_tool_notification(
++    tool_name: str, ids: dict[str, str], *, parent_name: str, parent_ids: dict[str, str],
++) -> Iterator[None]:
++    """Correlate hooks for an admitted attempt, independently of handler authority."""
++    root_id = _nested_root_id(parent_name, parent_ids)
++    attempt = _NestedToolNotification(
++        tool_name, ids, parent_ids["tool_call_id"] if root_id is None else root_id,
++        hermes_home_key(), current_scope(), threading.get_ident(),
++    )
++    token = _nested_notification.set(attempt)
++    try:
++        yield
++    finally:
++        attempt.open = False  # copied contexts retain the same attempt, not its ContextVar slot
++        _nested_notification.reset(token)
++
++
+ def _observe(hook_name: str, **kwargs: Any) -> None:
+     from agent.safe_worker_policy import safe_worker_enabled
+ 
+@@ -34,6 +88,10 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
+     if safe_worker_enabled():
+         return []
+     _observe(hook_name, **kwargs)
++    if hook_name in ("pre_tool_call", "post_tool_call"):
++        kwargs.pop("root_tool_call_id", None)
++        if root_id := _nested_root_id(kwargs.get("tool_name"), kwargs):
++            kwargs["root_tool_call_id"] = root_id
+     return _plugin_hooks(hook_name, **kwargs)
+ 
+ 
+diff --git a/hermes_cli/plugins_context.py b/hermes_cli/plugins_context.py
+index 165d4304db36b2a9c72cef06a6a038ff20f8e0a9..77a61842ffc6e18a31e7eadf8354667cd71d1757 100644
+--- a/hermes_cli/plugins_context.py
++++ b/hermes_cli/plugins_context.py
+@@ -9,10 +9,12 @@ a patch on ``hermes_cli.plugins.<name>`` reaches ctx methods as it did when the
+ from __future__ import annotations
+ 
+ import asyncio
++from copy import deepcopy
+ from functools import cached_property
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
++from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
+ 
++from hermes_cli import plugins_tool_policy
+ from hermes_cli.plugins_capability_ctx import PluginCapabilityCtxMixin
+ from hermes_cli.plugins_dispatch import DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS
+ from hermes_cli.plugins_idle_tasks import PluginIdleTaskCtxMixin
+@@ -314,6 +316,10 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
+                 self.manifest, "tool", name, registry, registered, previous,
+                 finalize=lambda: self._manager._remove_tool_name_if_unowned(name),
+             )
++            from weakref import ref
++            from agent.nested_tool_authority import _ToolOwner
++
++            registered._nested_owner = _ToolOwner(ref(self), ref(handle), scope)
+         _facade().logger.debug("Plugin %s registered tool: %s%s", self.manifest.name, name,
+                                " (override)" if override else "")
+         return handle
+@@ -528,6 +534,17 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
+         return self._register_entry("command", clean, self._manager._plugin_commands, entry,
+                                     "Plugin %s registered command: /%s", clean)
+ 
++    def dispatch_nested_tool(self, name: str, arguments: dict[str, Any]) -> str:
++        """Run an exact, granted local tool from this context's live agent tool handler.
++
++        Uses the parent call's execution scope and policy pipeline, with a separate
++        tool call ID and no nested transcript entry. Outside that handler, returns
++        a JSON error; a caller cannot supply a parent agent or widen its grants.
++        """
++        from agent.nested_tool_authority import _dispatch_nested_tool
++
++        return _dispatch_nested_tool(self, name, arguments)
++
+     def dispatch_tool(self, tool_name: str, args: dict, **kwargs) -> str:
+         """Dispatch a tool call through the registry with the parent agent (when available)
+         resolved automatically; returns the handler's JSON string. ``kwargs`` forward to dispatch."""
+@@ -813,6 +830,68 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
+         release = register_session_env(self._manager.scope_key, names, resolver, owner=self.plugin_id)
+         return self._track("session_env", getattr(resolver, "__qualname__", "resolver"), release)
+ 
++    def register_tool_policy(self, callback: plugins_tool_policy.ToolPolicy) -> PluginRegistration | None:
++        """Register a profile-local policy that can only narrow a session's projected tool names."""
++        if self._load_abandoned:
++            return None
++        release = plugins_tool_policy._register_tool_policy(self._manager.scope_key, callback)
++        handle = self._track("tool_policy", "policy", release)
++        # The deadline can expire after the entry guard but before the ledger tracks this policy.
++        if self._load_abandoned:
++            handle.dispose()
++            return None
++        return handle
++
++    def register_tool_hint(self, tool_name: str, content: str) -> PluginRegistration | None:
++        """Append bounded literal text only to requests declaring this exact tool name."""
++        if self._load_abandoned:
++            return None
++        from tools.registry import registry
++
++        scope = self._manager.scope_key
++        if isinstance(tool_name, str):
++            entry = registry.snapshot_registration(tool_name, scope=scope)
++            if entry is not None and entry.schema.get("name", tool_name) != tool_name:
++                raise self._refuse("a tool hint with a name inconsistent with its registered schema")
++        release = plugins_tool_policy._register_tool_hint(scope, tool_name, content)
++        handle = self._track("tool_hint", tool_name, release)
++        # A timed-out load can be swept between insertion and ledger tracking.
++        if self._load_abandoned:
++            handle.dispose()
++            return None
++        return handle
++
++    def project_tool_names(self, session_id: str | None, names: Iterable[str]) -> frozenset[str]:
++        """Project names through this profile's live policies; this does not authorize dispatch."""
++        return plugins_tool_policy.project_tool_names(session_id, names, scope=self._manager.scope_key)
++
++    def get_tool_catalog(
++        self, session_id: str | None, *, enabled_toolsets: list[str] | None = None,
++        disabled_toolsets: list[str] | None = None,
++    ) -> list[dict]:
++        """Return detached, uncollapsed tool schemas after applying live session policies.
++
++        Foreign profiles and resolution errors return an empty catalog. Visibility does not
++        authorize dispatch.
++        """
++        from hermes_cli.config_backend import ConfigBackendUnavailable
++        from tools.registry import registry
++
++        try:
++            scope = registry.current_scope_key()
++            if scope != self._manager.scope_key:
++                return []
++            # Keep tool orchestration out of the plugin context's cold import path.
++            from model_tools import _projected_live_tool_catalog
++
++            return deepcopy(_projected_live_tool_catalog(
++                session_id=session_id, enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
++                scope=scope,
++            ))
++        except (ConfigBackendUnavailable, Exception):
++            _facade().logger.debug("Plugin tool catalog resolution failed")
++            return []
++
+     def _track_callback(
+         self, kind: str, key: str, callback: Callable, mapping: dict[str, list[Callable]],
+         valid: set[str],
+diff --git a/hermes_cli/plugins_tool_policy.py b/hermes_cli/plugins_tool_policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9bacf521eba906cbdc3d5933db6ca2e68ab620c
+--- /dev/null
++++ b/hermes_cli/plugins_tool_policy.py
+@@ -0,0 +1,111 @@
++"""Profile-scoped tool name policies and static request hints registered by plugins.
++
++Keep this module independent of tool orchestration: plugin discovery can wait for
++registration to finish on a worker while model_tools is still being imported.
++"""
++
++from __future__ import annotations
++
++import logging
++import re
++import threading
++from typing import Callable, Iterable
++
++logger = logging.getLogger(__name__)
++
++ToolPolicy = Callable[[str | None, frozenset[str]], Iterable[str]]
++_tool_policies: dict[str, dict[object, ToolPolicy]] = {}
++_tool_policies_lock = threading.Lock()
++
++_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
++_MAX_HINT_BYTES = 2048
++_MAX_PROFILE_HINT_BYTES = 8192
++_tool_hints: dict[str, dict[object, tuple[str, str, int]]] = {}
++_tool_hints_lock = threading.Lock()
++
++
++def _register_tool_policy(scope: str, callback: ToolPolicy) -> Callable[[], None]:
++    """Append a policy to this profile's ordered registry and return its exact inverse."""
++    if not callable(callback):
++        raise TypeError("tool policy must be callable")
++    token = object()
++    with _tool_policies_lock:
++        _tool_policies.setdefault(scope, {})[token] = callback
++
++    def release() -> None:
++        with _tool_policies_lock:
++            policies = _tool_policies.get(scope)
++            if policies is not None:
++                policies.pop(token, None)
++                if not policies:
++                    del _tool_policies[scope]
++
++    return release
++
++
++def _register_tool_hint(scope: str, tool_name: str, content: str) -> Callable[[], None]:
++    """Store a literal suffix for an exact tool name; never use a global fallback."""
++    if not isinstance(tool_name, str) or not isinstance(content, str):
++        raise TypeError("tool hint name and content must be strings")
++    if not scope or not _TOOL_NAME.fullmatch(tool_name):
++        raise ValueError("tool hints require a profile and a tool name matching [A-Za-z0-9_-]{1,64}")
++    if len(content) > _MAX_HINT_BYTES or not content.strip() or "\0" in content:
++        raise ValueError(f"tool hint must be non-blank text of at most {_MAX_HINT_BYTES} UTF-8 bytes")
++    size = len(content.encode("utf-8"))  # Reject lone surrogates, too.
++    if size > _MAX_HINT_BYTES:
++        raise ValueError(f"tool hint must be at most {_MAX_HINT_BYTES} UTF-8 bytes")
++    token = object()
++    suffix = "\n\n" + content
++    with _tool_hints_lock:
++        hints = _tool_hints.setdefault(scope, {})
++        size += 2  # Count the request separator towards the aggregate bound.
++        if size + sum(entry[2] for entry in hints.values()) > _MAX_PROFILE_HINT_BYTES:
++            raise ValueError(f"tool hints exceed the profile limit of {_MAX_PROFILE_HINT_BYTES} UTF-8 bytes")
++        hints[token] = (tool_name, suffix, size)
++
++    def release() -> None:
++        with _tool_hints_lock:
++            hints = _tool_hints.get(scope)
++            if hints is not None:
++                hints.pop(token, None)
++                if not hints:
++                    del _tool_hints[scope]
++
++    return release
++
++
++def has_tool_hints(*, scope: str) -> bool:
++    with _tool_hints_lock:
++        return bool(_tool_hints.get(scope))
++
++
++def tool_hint_suffix(names: set[str], *, scope: str) -> str:
++    """Read live hints for the intersection of projected and serialized direct names."""
++    with _tool_hints_lock:
++        return "".join(text for name, text, _ in _tool_hints.get(scope, {}).values() if name in names)
++
++
++def has_tool_policies(*, scope: str) -> bool:
++    """Whether the profile needs the live projection path instead of stock resolution."""
++    with _tool_policies_lock:
++        return bool(_tool_policies.get(scope))
++
++
++def project_tool_names(session_id: str | None, names: Iterable[str], *, scope: str) -> frozenset[str]:
++    """Apply this profile's policies in order, without adding names or caching decisions."""
++    candidates = frozenset(names)
++    with _tool_policies_lock:
++        callbacks = tuple(_tool_policies.get(scope, {}).values())
++    for callback in callbacks:
++        try:
++            result = callback(session_id, candidates)
++            if isinstance(result, (str, bytes)):
++                raise TypeError("tool policy must return an iterable of names, not a string")
++            allowed = frozenset(result)
++            if not all(isinstance(name, str) for name in allowed):
++                raise TypeError("tool policy must return only string names")
++            candidates = frozenset(name for name in candidates if name in allowed)
++        except Exception:
++            logger.warning("Tool policy projection failed; returning no tool names")
++            return frozenset()
++    return candidates
+diff --git a/model_tools.py b/model_tools.py
+index c13b70fe4a5fddfbb6a39a3c9f9ed4906a1da4ae..49484b726ddcc4188e8d688bbb4b976f5cff33d5 100644
+--- a/model_tools.py
++++ b/model_tools.py
+@@ -531,15 +531,34 @@ _TOOL_SEARCH_LISTING_FORMS = {
+ }
+ 
+ 
+-def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+-                              quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
+-    """Uncached implementation of :func:`get_tool_definitions`."""
++def _resolve_tool_definitions(enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
++                              *, quiet_mode: bool) -> list[dict[str, Any]]:
+     tools_to_include = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode)
+     # Selection is per schema, not per process/profile. Kanban's local checks
+     # are uncached; the outer definitions cache already keys on this selection.
+     from tools.kanban_toolset_context import scoped_kanban_toolset_selection
+     with scoped_kanban_toolset_selection(enabled_toolsets):
+-        filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
++        return _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
++
++
++def _filter_hosted_tool_definitions(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    from tools.hosted_tool_policy import hosted_tool_refusal
++    return [tool for tool in tool_defs if hosted_tool_refusal(tool["function"]["name"]) is None]
++
++
++def resolve_live_tool_catalog(
++    enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
++) -> list[dict[str, Any]]:
++    """Uncollapsed stock candidates for projection, without publishing names or memoizing definitions."""
++    from tools.schema_sanitizer import sanitize_tool_schemas
++    resolved = _resolve_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode=True)
++    return _filter_hosted_tool_definitions(sanitize_tool_schemas(resolved))
++
++
++def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
++                              quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
++    """Uncached implementation of :func:`get_tool_definitions`."""
++    filtered_tools = _resolve_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode=quiet_mode)
+     global _last_resolved_tool_names
+     _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
+ 
+@@ -572,10 +591,9 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
+     except Exception as e:  # pragma: no cover — never break tool loading
+         logger.warning("Tool search assembly skipped: %s", e)
+ 
+-    from tools.hosted_tool_policy import hosted_tool_refusal
+     # A hosted scope runs only its allowlist (the tool_search bridge included): advertising the
+     # rest would only earn refusals.
+-    return [tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None]
++    return _filter_hosted_tool_definitions(filtered_tools)
+ 
+ 
+ def _active_model_config() -> tuple[str, dict[str, Any]]:
+@@ -736,6 +754,40 @@ def _emit_post_tool_call_hook(
+         logger.debug("post_tool_call hook error: %s", _hook_err)
+ 
+ 
++def _stock_tool_search_catalog(
++    *, enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
++) -> list[dict[str, Any]]:
++    return get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
++                                quiet_mode=True, skip_tool_search_assembly=True) or []
++
++
++def _session_tool_search_catalog(
++    *, session_id: Optional[str], enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
++) -> list[dict[str, Any]]:
++    """Resolve the uncollapsed local bridge catalog in the bound registry scope."""
++    from hermes_cli.plugins_tool_policy import has_tool_policies
++
++    scope = registry.current_scope_key()
++    if not has_tool_policies(scope=scope):
++        return _stock_tool_search_catalog(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
++    return _projected_live_tool_catalog(
++        session_id=session_id, enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, scope=scope,
++    )
++
++
++def _projected_live_tool_catalog(
++    *, session_id: Optional[str], enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
++    scope: str,
++) -> list[dict[str, Any]]:
++    """Resolve uncollapsed schemas and apply the bound profile's live name policies."""
++    from hermes_cli.plugins_tool_policy import project_tool_names
++    from tools.tool_search import session_tool_names
++
++    candidates = resolve_live_tool_catalog(enabled_toolsets, disabled_toolsets)
++    allowed = project_tool_names(session_id, session_tool_names(candidates), scope=scope)
++    return [tool for tool in candidates if tool["function"]["name"] in allowed]
++
++
+ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
+                           enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
+                           ids: Optional[_CallIds] = None):
+@@ -751,14 +803,25 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
+         return None
+     if not ts.is_bridge_tool(function_name):
+         return None
+-    # Un-collapsed catalog scoped to the session's toolsets, so a restricted
+-    # session (subagent, kanban worker) can't reach the whole registry via the bridge.
++    args = function_args or {}
++    # Connector execution keeps its stock toolset gate and remote authorization;
++    # only local targets are subject to the live session catalog at invocation.
++    is_connector_call = False
++    if function_name == ts.TOOL_CALL_NAME:
++        entries, _ = ts.normalize_tool_call_entries(args)
++        is_connector_call = bool(entries and ts.is_connector_name(entries[0]["name"]))
+     try:
+-        current_defs = get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+-                                            quiet_mode=True, skip_tool_search_assembly=True) or []
++        if is_connector_call:
++            current_defs = _stock_tool_search_catalog(
++                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
++            )
++        else:
++            current_defs = _session_tool_search_catalog(
++                session_id=ids.session_id if ids else None,
++                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
++            )
+     except Exception:
+         current_defs = []
+-    args = function_args or {}
+     from tools.managed_gateway_identity import CallRef
+     call = CallRef(turn_id=ids.turn_id, tool_call_id=ids.tool_call_id) if ids else None
+     if function_name == ts.TOOL_SEARCH_NAME:
+diff --git a/tests/agent/test_codemode_plugin_contract.py b/tests/agent/test_codemode_plugin_contract.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d68e9a22b052f3335a4564463133b94a6d1e12c5
+--- /dev/null
++++ b/tests/agent/test_codemode_plugin_contract.py
+@@ -0,0 +1,1409 @@
++"""Public contract for projecting tool names through a profile's plugin policies."""
++
++import copy
++import json
++import os
++import subprocess
++import sys
++import textwrap
++from collections.abc import Callable
++from contextlib import contextmanager
++from contextvars import Context, copy_context
++from threading import get_ident
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import MagicMock
++
++import httpx
++import pytest
++from openai.types.chat import ChatCompletionChunk
++
++from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
++
++
++SESSION_ID = "codemode-session"
++CANDIDATES = frozenset({"read_file", "write_file"})
++READ_ONLY = frozenset({"read_file"})
++
++
++@pytest.fixture
++def policy_context(tmp_path):
++    home = tmp_path / "profile-a"
++    home.mkdir()
++    manager = PluginManager(scope_key=str(home))
++    ctx = PluginContext(PluginManifest(name="codemode_policy_probe"), manager)
++    try:
++        yield manager, ctx
++    finally:
++        manager.unload(ctx.manifest)
++
++
++def _session_policy(grants: dict[str, frozenset[str]]):
++    # Grants are plugin-owned; Hermes supplies the current session and candidates.
++    def policy(session_id: str | None, candidate_names: frozenset[str]) -> frozenset[str]:
++        if session_id is None:
++            return frozenset()
++        return candidate_names & grants.get(session_id, frozenset())
++
++    return policy
++
++
++def test_projection_reevaluates_revoked_permission_for_the_same_session(policy_context):
++    _, ctx = policy_context
++    grants = {SESSION_ID: CANDIDATES}
++    ctx.register_tool_policy(_session_policy(grants))
++
++    assert ctx.project_tool_names(SESSION_ID, CANDIDATES) == CANDIDATES
++    grants[SESSION_ID] = READ_ONLY
++    assert ctx.project_tool_names(SESSION_ID, CANDIDATES) == READ_ONLY
++
++
++def test_projection_cannot_add_names_outside_the_candidates(policy_context):
++    _, ctx = policy_context
++
++    def policy(session_id: str | None, candidate_names: frozenset[str]) -> frozenset[str]:
++        assert session_id == SESSION_ID
++        assert isinstance(candidate_names, frozenset)
++        assert candidate_names == CANDIDATES
++        return READ_ONLY | {"terminal"}
++
++    ctx.register_tool_policy(policy)
++    projected = ctx.project_tool_names(SESSION_ID, set(CANDIDATES))
++
++    assert isinstance(projected, frozenset)
++    assert projected == READ_ONLY
++
++
++def test_projection_is_empty_for_sessions_without_a_grant(policy_context):
++    _, ctx = policy_context
++    ctx.register_tool_policy(_session_policy({SESSION_ID: READ_ONLY}))
++
++    assert ctx.project_tool_names(SESSION_ID, CANDIDATES) == READ_ONLY
++    assert ctx.project_tool_names("unknown-session", CANDIDATES) == frozenset()
++    assert ctx.project_tool_names(None, CANDIDATES) == frozenset()
++
++
++def test_projection_fails_closed_when_policy_raises(policy_context):
++    _, ctx = policy_context
++
++    def broken_policy(_session_id, _candidates):
++        raise ValueError("grant unavailable")
++
++    ctx.register_tool_policy(broken_policy)
++
++    assert ctx.project_tool_names(SESSION_ID, CANDIDATES) == frozenset()
++
++
++@pytest.mark.parametrize("remove_by", ["dispose", "unload"])
++def test_projection_stops_applying_removed_policy(policy_context, remove_by):
++    manager, ctx = policy_context
++    handle = ctx.register_tool_policy(_session_policy({SESSION_ID: READ_ONLY}))
++    assert ctx.project_tool_names(SESSION_ID, CANDIDATES) == READ_ONLY
++
++    if remove_by == "dispose":
++        handle.dispose()
++    else:
++        assert manager.unload(ctx.manifest)
++
++    assert not handle.active
++    assert ctx.project_tool_names(SESSION_ID, CANDIDATES) == CANDIDATES
++
++
++def test_projection_does_not_inherit_policy_from_another_profile(policy_context, tmp_path):
++    _, ctx_a = policy_context
++    home_b = tmp_path / "profile-b"
++    home_b.mkdir()
++    manager_b = PluginManager(scope_key=str(home_b))
++    ctx_b = PluginContext(ctx_a.manifest, manager_b)
++    ctx_a.register_tool_policy(_session_policy({SESSION_ID: READ_ONLY}))
++
++    assert ctx_a.project_tool_names(SESSION_ID, CANDIDATES) == READ_ONLY
++    assert ctx_b.project_tool_names(SESSION_ID, CANDIDATES) == CANDIDATES
++    assert ctx_a.project_tool_names(SESSION_ID, CANDIDATES) == READ_ONLY
++
++
++def test_cold_model_tools_import_loads_tool_policy_before_plugin_deadline(tmp_path):
++    home = tmp_path / "profile"
++    plugin = home / "plugins" / "codemode_policy_probe"
++    plugin.mkdir(parents=True)
++    empty_bundled = tmp_path / "bundled"
++    empty_bundled.mkdir()
++    (home / "config.yaml").write_text(
++        'plugins: {enabled: [codemode_policy_probe], load_timeout_seconds: 1}\n', encoding="utf-8"
++    )
++    (plugin / "plugin.yaml").write_text(
++        'name: codemode_policy_probe\nversion: "0.1.0"\ndescription: "Tool policy probe"\n', encoding="utf-8"
++    )
++    (plugin / "__init__.py").write_text(textwrap.dedent("""\
++        def register(ctx):
++            ctx.register_tool_policy(lambda session_id, names: names & {"read_file"})
++    """), encoding="utf-8")
++    child = textwrap.dedent("""\
++        import model_tools
++        from hermes_cli.plugins import PluginContext, get_plugin_manager
++
++        manager = get_plugin_manager()
++        plugin = manager._plugins["codemode_policy_probe"]
++        assert plugin.enabled, plugin.error
++        ctx = PluginContext(plugin.manifest, manager)
++        assert ctx.project_tool_names("test-session", {"read_file", "write_file"}) == {"read_file"}
++    """)
++
++    result = subprocess.run(
++        [sys.executable, "-B", "-c", child],
++        env={**os.environ, "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(empty_bundled),
++             "HERMES_ENABLE_PROJECT_PLUGINS": "0"},
++        capture_output=True, text=True, timeout=30, check=False,
++    )
++
++    assert result.returncode == 0, result.stdout + result.stderr
++
++
++VISIBILITY_TOOLSET = "codemode_visibility_probe"
++VISIBILITY_SIBLINGS = ("codemode_probe_archive", "codemode_probe_inspect")
++VISIBILITY_TARGET = "codemode_probe_export"
++VISIBILITY_NAMES = frozenset((*VISIBILITY_SIBLINGS, VISIBILITY_TARGET))
++SEARCH_BRIDGE = frozenset({"tool_search", "tool_describe", "tool_call"})
++PEER_SESSION = "codemode-peer-session"
++
++
++@pytest.fixture
++def tool_search_mode(request):
++    return getattr(request, "param", "on")
++
++
++@contextmanager
++def _registered_visibility_grants(tool_search_mode, *, target_handler=None):
++    from hermes_cli.config import get_config_path
++    from hermes_cli.plugins import get_plugin_manager
++
++    get_config_path().write_text(
++        'model: {default: codemode-wire-probe, context_length: 65536}\n'
++        f'tools: {{tool_search: {{enabled: "{tool_search_mode}", listing: "on"}}}}\n',
++        encoding="utf-8",
++    )
++    manager = get_plugin_manager()
++    ctx = PluginContext(PluginManifest(name=VISIBILITY_TOOLSET), manager)
++    granted_names = VISIBILITY_NAMES | SEARCH_BRIDGE
++    grants: dict[str, frozenset[str]] = {SESSION_ID: granted_names, PEER_SESSION: granted_names}
++
++    def unexpected_execution(_args, **_kwargs):
++        pytest.fail("Tool visibility must not execute a fixture tool")
++
++    schemas = {
++        name: {
++            "name": name,
++            "description": f"Fixture capability: {name.rsplit('_', 1)[-1]} a record.",
++            "parameters": {
++                "type": "object",
++                "properties": {"record_id": {"type": "string"}},
++                "required": ["record_id"],
++            },
++        }
++        for name in sorted(VISIBILITY_NAMES)
++    }
++    try:
++        for name, schema in schemas.items():
++            handler = unexpected_execution
++            if name == VISIBILITY_TARGET and target_handler is not None:
++                handler = target_handler
++            assert ctx.register_tool(name, VISIBILITY_TOOLSET, copy.deepcopy(schema), handler)
++        ctx.register_tool_policy(_session_policy(grants))
++        yield ctx, grants, schemas
++    finally:
++        manager.unload(ctx.manifest)
++
++
++@pytest.fixture
++def visibility_grants(tool_search_mode):
++    with _registered_visibility_grants(tool_search_mode) as registration:
++        yield registration
++
++
++@pytest.fixture
++def recording_visibility_grants():
++    starts: list[str] = []
++
++    def record_start(args, **_kwargs):
++        starts.append(args["record_id"])
++        return json.dumps({"ok": True})
++
++    with _registered_visibility_grants("on", target_handler=record_start) as (_, grants, _):
++        yield grants, starts
++
++
++def _declaration_agent(
++    session_id, request, *, persistence=None, session_db=None,
++    api_mode="chat_completions", enabled_toolsets=None,
++) -> Any:
++    from run_agent import AIAgent
++
++    if enabled_toolsets is None:
++        enabled_toolsets = [VISIBILITY_TOOLSET]
++    agent: Any = AIAgent(
++        session_id=session_id, enabled_toolsets=enabled_toolsets, provider="custom",
++        api_mode=api_mode, base_url="https://codemode-wire.invalid/v1",
++        api_key="fixture-key", model="codemode-wire-probe", quiet_mode=True,
++        skip_context_files=True, skip_memory=True, skip_background_review=True,
++        persistence=persistence, session_db=session_db,
++    )
++    request.addfinalizer(agent.close)
++    agent._empty_content_retries = 0  # Usually initialized at turn entry.
++    return agent
++
++
++def _request_payload(agent, *, system_prompt=""):
++    from agent.turn_api_request import build_request_payload
++
++    messages = [{"role": "user", "content": "Hello"}]
++    if system_prompt:
++        messages.insert(0, {"role": "system", "content": system_prompt})
++    return build_request_payload(
++        agent, api_messages=messages,
++        _moa_prepared_request=None, tools_for_api=agent.tools, system_message="",
++        api_call_count=1, api_request_id="request", effective_task_id="task", turn_id="turn",
++    ).api_kwargs
++
++
++def _request_tools(agent):
++    return _request_payload(agent)["tools"]
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off", "on"], indirect=True, ids=["direct", "listing"])
++def test_provider_declarations_follow_live_session_grants(visibility_grants, tool_search_mode, request):
++    _, grants, schemas = visibility_grants
++    agent = _declaration_agent(SESSION_ID, request)
++    peer = _declaration_agent(PEER_SESSION, request)
++    original_tools = copy.deepcopy(agent.tools)
++    granted = copy.deepcopy(_request_tools(agent))
++    assert _request_tools(peer) == granted
++    assert agent.tools == original_tools
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    revoked = _request_tools(agent)
++    assert agent.tools == original_tools
++    assert _request_tools(peer) == granted
++
++    granted_defs = {tool["function"]["name"]: tool["function"] for tool in granted}
++    if tool_search_mode == "on":
++        assert VISIBILITY_TARGET not in granted_defs  # Deferred, but listed by the stock bridge.
++        assert VISIBILITY_TARGET in granted_defs["tool_search"]["description"]
++        revoked_defs = {tool["function"]["name"]: tool["function"] for tool in revoked}
++        assert VISIBILITY_TARGET not in revoked_defs
++        listing = revoked_defs["tool_search"]["description"]
++        assert all(name in listing for name in VISIBILITY_SIBLINGS)
++        assert VISIBILITY_TARGET not in listing
++    else:
++        assert granted_defs == schemas
++        assert revoked == [tool for tool in granted if tool["function"]["name"] != VISIBILITY_TARGET]
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off"], indirect=True, ids=["direct"])
++def test_unhinted_policy_request_does_not_arm_prompt_cache_replay(visibility_grants, request, monkeypatch):
++    from agent import turn_api_request
++    from hermes_cli.plugins import get_plugin_manager
++
++    ctx, grants, _ = visibility_grants
++    agent = _declaration_agent(SESSION_ID, request)
++    grants[SESSION_ID] = frozenset({VISIBILITY_TARGET})
++    replayed_tools: list[set[str]] = []
++
++    def declared_names(api_kwargs):
++        return {tool["function"]["name"] for tool in (api_kwargs.get("tools") or [])}
++
++    def record_replay(_agent, api_kwargs):
++        replayed_tools.append(declared_names(api_kwargs))
++
++    # The warmer can replay this payload independently of the turn, after its grant changes.
++    # Record the handoff instead of starting background provider I/O.
++    monkeypatch.setattr(turn_api_request, "start_in_flight_prompt_cache_warming", record_replay)
++
++    def build(request_id):
++        messages = [{"role": "user", "content": "Hello"}]
++        return turn_api_request.build_api_request(
++            agent, api_messages=messages, _moa_prepared_request=None, tools_for_api=agent.tools,
++            system_message="", messages=messages, original_user_message="Hello", approx_tokens=1,
++            total_chars=5, retry_count=0, api_call_count=1, api_request_id=request_id,
++            api_start_time=0.0, effective_task_id="task", turn_id="turn",
++        ).api_kwargs
++
++    assert declared_names(build("policy-request")) == {VISIBILITY_TARGET}
++    policy_replays = replayed_tools.copy()
++    grants[SESSION_ID] = frozenset(VISIBILITY_SIBLINGS)
++    assert declared_names(_request_payload(agent)) == set(VISIBILITY_SIBLINGS)
++
++    assert get_plugin_manager().unload(ctx.manifest)
++    replayed_tools.clear()
++    stock_request = build("stock-request")
++    assert replayed_tools == [declared_names(stock_request)]
++    assert not policy_replays, "An unhinted policy request must not be handed off for stale replay"
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off"], indirect=True, ids=["direct"])
++def test_chat_stream_reconnect_rechecks_tool_grant(visibility_grants, request, monkeypatch):
++    _, grants, _ = visibility_grants
++    monkeypatch.setenv("HERMES_STREAM_RETRIES", "1")
++    agent = _declaration_agent(SESSION_ID, request)
++    agent._api_max_retries = 2  # Allow a retry that rebuilds the request at the turn level.
++    sent: list[set[str]] = []
++    reply = "Recovered after the disconnect."
++
++    def create(**kwargs):
++        assert kwargs["stream"] is True
++        assert len(sent) < 2, "Expected at most two provider sends"
++        sent.append({tool["function"]["name"] for tool in (kwargs.get("tools") or [])})
++        if len(sent) == 1:
++            grants[SESSION_ID] -= {VISIBILITY_TARGET}
++            raise httpx.ReadError("Fixture connection dropped before any deltas")
++
++        chunks = [
++            ChatCompletionChunk.model_validate({
++                "id": "chatcmpl-codemode-probe", "object": "chat.completion.chunk", "created": 0,
++                "model": kwargs["model"],
++                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
++            })
++            for delta, finish in [({"role": "assistant", "content": reply}, None), ({}, "stop")]
++        ]
++        # Do not expose a `choices` attribute on the stream itself: Relay would
++        # treat it as an already-completed response instead of consuming deltas.
++        stream = MagicMock(spec=["__iter__", "close", "response"])
++        stream.__iter__.return_value = iter(chunks)
++        stream.response = SimpleNamespace(headers={})
++        return stream
++
++    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
++    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **_kwargs: client)
++    monkeypatch.setattr(agent, "_close_request_openai_client", lambda *_args, **_kwargs: None)
++
++    result = agent.run_conversation("Hello")
++
++    assert result["final_response"] == reply
++    assert len(sent) == 2
++    assert VISIBILITY_TARGET in sent[0]
++    assert all(set(VISIBILITY_SIBLINGS) <= names for names in sent)
++    assert VISIBILITY_TARGET not in sent[1], "Reconnecting must not re-declare the revoked tool"
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off"], indirect=True, ids=["direct"])
++def test_codex_stream_reconnect_rechecks_tool_grant(visibility_grants, request, monkeypatch):
++    _, grants, _ = visibility_grants
++    agent = _declaration_agent(SESSION_ID, request, api_mode="codex_responses")
++    agent._api_max_retries = 2  # Allow the outer turn to rebuild once with the current grant.
++    sent: list[dict[str, Any]] = []
++    reply = "Recovered after the disconnect."
++
++    def create(**kwargs):
++        assert len(sent) < 2, "Expected at most two provider sends"
++        # The SDK merges extra_body (which may carry tools) into the wire body.
++        extra_body = kwargs.pop("extra_body", None) or {}
++        sent.append(copy.deepcopy({**kwargs, **extra_body}))
++        if len(sent) == 1:
++            grants[SESSION_ID] -= {VISIBILITY_TARGET}
++            raise httpx.ReadError("Fixture connection dropped before the stream opened")
++
++        message = SimpleNamespace(
++            type="message", role="assistant", status="completed",
++            content=[SimpleNamespace(type="output_text", text=reply)],
++        )
++        stream = MagicMock(spec=["__iter__", "close"])
++        stream.__iter__.return_value = iter([
++            SimpleNamespace(type="response.output_item.done", item=message),
++            SimpleNamespace(
++                type="response.completed",
++                response=SimpleNamespace(
++                    id="resp_codemode_retry", status="completed",
++                    usage=SimpleNamespace(input_tokens=10, output_tokens=6, total_tokens=16),
++                ),
++            ),
++        ])
++        return stream
++
++    client = SimpleNamespace(responses=SimpleNamespace(create=create))
++    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **_kwargs: client)
++    monkeypatch.setattr(agent, "_close_request_openai_client", lambda *_args, **_kwargs: None)
++
++    result = agent.run_conversation("Hello")
++
++    assert result["completed"] is True
++    assert result["final_response"] == reply
++    assert len(sent) == 2
++    assert all(body["stream"] is True for body in sent)
++    before, after = ({tool["name"] for tool in body["tools"] if tool["type"] == "function"} for body in sent)
++    assert VISIBILITY_TARGET in before
++    assert set(VISIBILITY_SIBLINGS) <= before & after
++    assert VISIBILITY_TARGET not in after, "Reconnecting must not re-declare the revoked tool"
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off"], indirect=True, ids=["direct"])
++def test_provider_system_hint_follows_live_session_grants_and_disposal(visibility_grants, request):
++    from agent.system_prompt import build_system_prompt
++    from hermes_cli.config import get_config_path
++    from persistence.conversation.sessions import NewSession
++    from persistence_assembly import open_persistence, profile_scope
++
++    ctx, grants, _ = visibility_grants
++    granted_names = grants[SESSION_ID]
++    grants[PEER_SESSION] -= {VISIBILITY_TARGET}
++    hint = "Codemode visibility probe: confirm the record ID before exporting."
++    store = open_persistence(profile_scope())
++    request.addfinalizer(store.close)
++    agent = _declaration_agent(SESSION_ID, request, persistence=store)
++    peer = _declaration_agent(PEER_SESSION, request, persistence=store)
++
++    bases = {}
++    for session in (agent, peer):
++        base = build_system_prompt(session, system_message=f"Original prompt for {session.session_id}.")
++        session._cached_system_prompt = bases[session.session_id] = base
++        store.sessions.create(NewSession(session_id=session.session_id, source="cli", system_prompt=base))
++
++    def saved_state(session_id):
++        row = store.sessions.get(session_id)
++        assert row is not None
++        return row.system_prompt, row.model_config_json, row.tool_names
++
++    saved = {session_id: saved_state(session_id) for session_id in bases}
++    config_path = get_config_path()
++    original_config = config_path.read_bytes()
++
++    def check_request(session, *, declared, hinted=False):
++        payload = _request_payload(session, system_prompt=session._cached_system_prompt)
++        names = {tool["function"]["name"] for tool in (payload.get("tools") or [])}
++        assert (VISIBILITY_TARGET in names) == declared
++        system = [message["content"] for message in payload["messages"] if message["role"] == "system"]
++        base = bases[session.session_id]
++        if hinted:
++            assert sum(text.count(hint) for text in system) == 1
++        else:
++            assert system == [base]
++        assert session._cached_system_prompt == base
++        assert saved_state(session.session_id) == saved[session.session_id]
++
++    check_request(agent, declared=True)
++    check_request(peer, declared=False)
++    registration = ctx.register_tool_hint(VISIBILITY_TARGET, hint)
++    assert registration is not None
++    check_request(agent, declared=True, hinted=True)
++    check_request(peer, declared=False)
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    check_request(agent, declared=False)
++    del grants[SESSION_ID]  # Same agent and session, now without a recognized grant.
++    check_request(agent, declared=False)
++    grants[SESSION_ID] = granted_names
++    check_request(agent, declared=True, hinted=True)
++
++    registration.dispose()
++    check_request(agent, declared=True)
++    check_request(peer, declared=False)
++    assert config_path.read_bytes() == original_config
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off"], indirect=True, ids=["direct"])
++def test_resumed_tool_prefix_does_not_restore_revoked_visibility(visibility_grants, request):
++    from agent.system_prompt import build_system_prompt
++    from persistence.conversation.sessions import NewSession
++    from persistence.core.identity import SessionId
++    from persistence_assembly import open_persistence, profile_scope
++    from tools.mcp_tool_agent import persist_agent_tool_names, restore_agent_tool_prefix
++
++    ctx, grants, _ = visibility_grants
++    hint = "Codemode resume probe: confirm the record ID before exporting."
++    assert ctx.register_tool_hint(VISIBILITY_TARGET, hint) is not None
++    store = open_persistence(profile_scope())
++    request.addfinalizer(store.close)
++    original = _declaration_agent(SESSION_ID, request, persistence=store, session_db=store)
++    base = build_system_prompt(original, system_message="Original prompt for resumed visibility.")
++    store.sessions.create(NewSession(session_id=SessionId(SESSION_ID), source="cli", system_prompt=base))
++
++    before = _request_payload(original, system_prompt=base)
++    assert {tool["function"]["name"] for tool in before["tools"]} == VISIBILITY_NAMES
++    assert any(hint in message["content"] for message in before["messages"] if message["role"] == "system")
++    catalog = copy.deepcopy(ctx.get_tool_catalog(SESSION_ID, enabled_toolsets=[VISIBILITY_TOOLSET]))
++    assert {tool["function"]["name"] for tool in catalog} == VISIBILITY_NAMES
++    persist_agent_tool_names(original)
++    saved = store.sessions.get(SESSION_ID)
++    assert saved is not None and saved.tool_names
++    pin = json.loads(saved.tool_names)
++    assert pin["tools"] == before["tools"]
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    resumed = _declaration_agent(SESSION_ID, request, persistence=store, session_db=store)
++    restore_agent_tool_prefix(resumed, pin)
++    assert resumed.tools == pin["tools"]  # The stock prefix still contains the revoked schema.
++    assert saved.system_prompt is not None
++    after = _request_payload(resumed, system_prompt=saved.system_prompt)
++    assert after["tools"] == [tool for tool in before["tools"] if tool["function"]["name"] != VISIBILITY_TARGET]
++    assert [message["content"] for message in after["messages"] if message["role"] == "system"] == [base]
++    assert ctx.get_tool_catalog(SESSION_ID, enabled_toolsets=[VISIBILITY_TOOLSET]) == [
++        tool for tool in catalog if tool["function"]["name"] != VISIBILITY_TARGET
++    ]
++    persisted = store.sessions.get(SESSION_ID)
++    assert persisted is not None and persisted.tool_names == saved.tool_names
++
++
++@pytest.mark.parametrize("bridge", ["tool_search", "tool_describe"])
++def test_tool_search_catalog_follows_live_session_grants(visibility_grants, bridge):
++    from model_tools import get_tool_definitions, handle_function_call
++
++    ctx, grants, schemas = visibility_grants
++    toolsets = [VISIBILITY_TOOLSET]
++    declared = {tool["function"]["name"] for tool in get_tool_definitions(enabled_toolsets=toolsets)}
++    assert bridge in declared
++    assert VISIBILITY_TARGET not in declared
++    unknown_role = "codemode-unknown-role"
++    assert ctx.project_tool_names(unknown_role, VISIBILITY_NAMES) == frozenset()
++
++    names = [VISIBILITY_TARGET, *VISIBILITY_SIBLINGS]
++    args = {"queries" if bridge == "tool_search" else "names": names}
++
++    def catalog(session_id):
++        payload = json.loads(handle_function_call(bridge, args, session_id=session_id, enabled_toolsets=toolsets))
++        if bridge == "tool_search":
++            assert {name for result in payload["results"] for name in result["matches"]} == set(payload["tools"])
++        return payload["tools"]
++
++    granted = catalog(SESSION_ID)
++    assert set(granted) == VISIBILITY_NAMES
++    schema = schemas[VISIBILITY_TARGET]
++    if bridge == "tool_search":
++        assert granted[VISIBILITY_TARGET]["required"] == schema["parameters"]["required"]
++    else:
++        assert granted[VISIBILITY_TARGET] == {key: schema[key] for key in ("description", "parameters")}
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    assert catalog(SESSION_ID) == {name: granted[name] for name in VISIBILITY_SIBLINGS}
++    assert catalog(unknown_role) == {}
++
++
++@pytest.mark.parametrize("tool_search_mode", ["off", "on"], indirect=True, ids=["direct", "deferred"])
++def test_sdk_tool_catalog_matches_stock_schemas_with_live_grants(visibility_grants, tool_search_mode):
++    import model_tools
++    from agent.runtime_scope import bind_state
++    from hermes_scope import Principal, Scope
++
++    ctx, grants, _ = visibility_grants
++    toolsets = [VISIBILITY_TOOLSET]
++
++    def stock_declarations():
++        declared = model_tools.get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True)
++        if tool_search_mode == "off":
++            return declared
++        declared_names = {tool["function"]["name"] for tool in declared}
++        assert "tool_describe" in declared_names
++        assert VISIBILITY_NAMES.isdisjoint(declared_names)
++        described = json.loads(model_tools.handle_function_call(
++            "tool_describe", {"names": sorted(VISIBILITY_NAMES)},
++            session_id=SESSION_ID, enabled_toolsets=toolsets,
++        ))["tools"]
++        return [{"type": "function", "function": {"name": name, **schema}} for name, schema in described.items()]
++
++    def by_name(declarations):
++        return {tool["function"]["name"]: tool for tool in declarations}
++
++    def lookup(session_id=SESSION_ID, **filters):
++        options = {"enabled_toolsets": toolsets, **filters}
++        published = copy.deepcopy(model_tools._last_resolved_tool_names)
++        declarations = ctx.get_tool_catalog(session_id, **options)
++        assert model_tools._last_resolved_tool_names == published
++        assert isinstance(declarations, list)
++        return declarations
++
++    stock = copy.deepcopy(by_name(stock_declarations()))
++    assert stock.keys() == VISIBILITY_NAMES
++    # Publish a different stock selection so an SDK lookup cannot silently
++    # replace it with the visibility tool names, even before revocation.
++    model_tools.get_tool_definitions(enabled_toolsets=["file"], quiet_mode=True)
++    granted = lookup()
++    granted_by_name = by_name(granted)
++    assert len(granted) == len(stock)
++    assert granted_by_name == stock
++
++    pristine = copy.deepcopy(granted_by_name)
++    record_id = granted_by_name[VISIBILITY_TARGET]["function"]["parameters"]["properties"]["record_id"]
++    record_id["type"] = "integer"
++    assert by_name(lookup()) == pristine
++    assert by_name(stock_declarations()) == stock
++
++    assert lookup(enabled_toolsets=[]) == []
++    assert lookup(disabled_toolsets=toolsets) == []
++    grants[SESSION_ID] |= {"read_file"}
++    principal = Principal("catalog-owner")
++    hosted = Scope("test-tenant", "catalog-agent", principal, owner=principal, can_administer=True)
++    with bind_state(hosted):
++        visible = lookup(enabled_toolsets=[VISIBILITY_TOOLSET, "file"])
++        assert by_name(visible).keys() == {"read_file"}
++    grants[SESSION_ID] -= {"read_file"}
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    assert by_name(lookup()) == {name: pristine[name] for name in VISIBILITY_SIBLINGS}
++    assert lookup("unknown-session") == []
++
++
++def test_live_catalog_tracks_late_mcp_discovery_and_revocation(visibility_grants, request, monkeypatch):
++    import asyncio
++    from unittest.mock import AsyncMock
++
++    from model_tools import handle_function_call
++    from tools import mcp_tool
++    from tools.mcp_tool_agent import refresh_agent_mcp_tools
++    from tools.mcp_tool_costs import pending_charge
++    from tools.mcp_tool_scope import _server_key
++    from tools.registry import registry
++
++    ctx, grants, _ = visibility_grants
++    server = mcp_tool.MCPServerTask("codemode_late_probe")
++    raw_name = "lookup_label"
++    late = "mcp__codemode_late_probe__lookup_label"
++    control = VISIBILITY_SIBLINGS[0]
++    names = [late, control]
++    toolsets = [VISIBILITY_TOOLSET, f"mcp-{server.name}"]
++    grants[SESSION_ID] |= {late}
++    agent = _declaration_agent(SESSION_ID, request, enabled_toolsets=toolsets)
++    assert SEARCH_BRIDGE <= {tool["function"]["name"] for tool in _request_tools(agent)}
++
++    def catalogs(session_id):
++        options = {"enabled_toolsets": agent.enabled_toolsets, "disabled_toolsets": agent.disabled_toolsets}
++        sdk = {tool["function"]["name"]: tool["function"] for tool in ctx.get_tool_catalog(session_id, **options)}
++        search = json.loads(handle_function_call("tool_search", {"queries": names}, session_id=session_id, **options))
++        describe = json.loads(handle_function_call("tool_describe", {"names": names}, session_id=session_id, **options))
++        assert {name for result in search["results"] for name in result["matches"]} == set(search["tools"])
++        return sdk, search["tools"], describe["tools"]
++
++    assert registry.get_entry(late) is None
++    before_sdk, before_search, before_describe = copy.deepcopy(catalogs(agent.session_id))
++    assert all(late not in view and control in view for view in (before_sdk, before_search, before_describe))
++
++    parameters = {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]}
++    tool = SimpleNamespace(name=raw_name, description="Look up a fixture label.", inputSchema=parameters)
++    session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[tool])), call_tool=AsyncMock())
++    server.session = session
++    server._config = {"tool_costs": {raw_name: 1}, "spend_limit": 2}
++    key = _server_key(server.name)
++    monkeypatch.setitem(mcp_tool._servers, key, server)
++    try:
++        asyncio.run(server._refresh_tools())  # Real tools/list refresh; only the transport response is mocked.
++        session.list_tools.assert_awaited_once()
++        entry = registry.get_entry(late)
++        assert entry is not None
++        handler = MagicMock(wraps=entry.handler)
++        monkeypatch.setattr(entry, "handler", handler)
++        refresh_agent_mcp_tools(agent, preserve_prefix=True)
++        charge = pending_charge(key, server.name, raw_name, agent.session_id)
++        assert charge is not None and charge.spent() == 0
++
++        sdk, search, describe = catalogs(agent.session_id)
++        assert sdk[late] == {"name": late, "description": tool.description, "parameters": parameters}
++        assert describe[late] == {field: sdk[late][field] for field in ("description", "parameters")}
++        assert search[late]["description"] == sdk[late]["description"]
++        assert search[late]["required"] == sdk[late]["parameters"]["required"]
++        assert (sdk[control], search[control], describe[control]) == (
++            before_sdk[control], before_search[control], before_describe[control],
++        )
++        assert catalogs("codemode-unknown-session") == ({}, {}, {})
++
++        grants[agent.session_id] -= {late}
++        assert catalogs(agent.session_id) == (before_sdk, before_search, before_describe)
++        assert registry.get_entry(late) is entry  # Revocation, not deregistration, hid it.
++        handler.assert_not_called()
++        session.call_tool.assert_not_called()
++        assert charge.spent() == 0
++    finally:
++        server._deregister_tools()
++        for mapping in (mcp_tool._server_tool_scopes, mcp_tool._server_trust_levels,
++                        mcp_tool._tool_read_only_hints, mcp_tool._server_cost_policies):
++            mapping.pop(key, None)
++
++
++def test_sdk_tool_catalog_refuses_a_foreign_active_profile(visibility_grants, tmp_path):
++    from agent.runtime_scope import bind_profile_scope
++
++    ctx, grants, _ = visibility_grants
++    grants[SESSION_ID] |= {"read_file"}
++    toolsets = [VISIBILITY_TOOLSET, "file"]
++    owned = ctx.get_tool_catalog(SESSION_ID, enabled_toolsets=toolsets)
++    assert {tool["function"]["name"] for tool in owned} == VISIBILITY_NAMES | {"read_file"}
++
++    foreign_home = tmp_path / "foreign-profile"
++    foreign_home.mkdir()
++    with bind_profile_scope(foreign_home, hydrate_secrets=False):
++        assert ctx.get_tool_catalog(SESSION_ID, enabled_toolsets=toolsets) == []
++
++
++def _local_bridge_call(record_id):
++    return {"calls": [{"name": VISIBILITY_TARGET, "arguments": {"record_id": record_id}}]}
++
++
++def test_public_tool_call_refuses_revoked_local_target(recording_visibility_grants):
++    from model_tools import get_tool_definitions, handle_function_call
++
++    grants, starts = recording_visibility_grants
++    toolsets = [VISIBILITY_TOOLSET]
++    declared = {tool["function"]["name"] for tool in get_tool_definitions(enabled_toolsets=toolsets)}
++    assert "tool_call" in declared and VISIBILITY_TARGET not in declared
++
++    def call(record_id):
++        return json.loads(handle_function_call(
++            "tool_call", _local_bridge_call(record_id), session_id=SESSION_ID, enabled_toolsets=toolsets,
++        ))
++
++    assert call("granted") == {"ok": True}
++    assert starts == ["granted"]
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    refused = call("revoked")
++    assert starts == ["granted"], refused
++    assert "not available in this session" in refused["error"]
++    assert VISIBILITY_TARGET in refused["error"]
++
++
++def test_agent_tool_call_batch_refuses_revoked_local_target(recording_visibility_grants, request):
++    grants, starts = recording_visibility_grants
++    agent = _declaration_agent(SESSION_ID, request)
++    assert "tool_call" in agent.valid_tool_names and VISIBILITY_TARGET not in agent.valid_tool_names
++
++    def call(record_id):
++        tool_call = SimpleNamespace(
++            id=f"call_{record_id}", type="function",
++            function=SimpleNamespace(name="tool_call", arguments=json.dumps(_local_bridge_call(record_id))),
++        )
++        messages = []
++        agent._execute_tool_calls(SimpleNamespace(tool_calls=[tool_call]), messages, SESSION_ID)
++        (result,) = messages
++        assert result["role"] == "tool"
++        assert result["tool_call_id"] == tool_call.id
++        return json.loads(result["content"])
++
++    assert call("granted") == {"ok": True}
++    assert starts == ["granted"]
++
++    grants[SESSION_ID] -= {VISIBILITY_TARGET}
++    refused = call("revoked")
++    assert starts == ["granted"], refused
++    assert "not available in this session" in refused["error"]
++    assert VISIBILITY_TARGET in refused["error"]
++
++
++NESTED_PARENT = "codemode_probe_parent"
++NESTED_TASK = "codemode-probe-task"
++MISSING_RECORD_ID = "missing-record"
++FIXTURE_LOOKUP_ERROR = "Fixture record not found"
++
++
++@pytest.fixture
++def nested_dispatch_probe():
++    starts: list[tuple[str, str]] = []
++    hooks: list[tuple[str, str, str, str, str | None]] = []
++    on_parent_start: list[Callable[[], None]] = []
++
++    def target(args, **_kwargs):
++        record_id = args["record_id"]
++        starts.append((VISIBILITY_TARGET, record_id))
++        if record_id == MISSING_RECORD_ID:
++            return json.dumps({"error": FIXTURE_LOOKUP_ERROR})
++        return json.dumps({"found": True, "record_id": record_id})
++
++    with _registered_visibility_grants("off", target_handler=target) as (ctx, grants, _):
++        def parent(args, **_kwargs):
++            record_id = args["record_id"]
++            starts.append((NESTED_PARENT, record_id))
++            if args["revoke_target"]:
++                grants[SESSION_ID] -= {VISIBILITY_TARGET}
++            for callback in on_parent_start:
++                callback()
++            # Keep the inner response separate from executor errors in the parent call itself.
++            result = ctx.dispatch_nested_tool(VISIBILITY_TARGET, {"record_id": record_id})
++            return json.dumps({"nested_result": result})
++
++        schema = {
++            "name": NESTED_PARENT,
++            "description": "Invoke the in-memory fixture target.",
++            "parameters": {
++                "type": "object",
++                "properties": {"record_id": {"type": "string"}, "revoke_target": {"type": "boolean"}},
++                "required": ["record_id", "revoke_target"],
++            },
++        }
++        assert ctx.register_tool(NESTED_PARENT, VISIBILITY_TOOLSET, schema, parent)
++        grants[SESSION_ID] |= {NESTED_PARENT}
++
++        def observe(phase, *, tool_name, session_id, tool_call_id, status=None, **_kwargs):
++            hooks.append((tool_name, phase, session_id, tool_call_id, status))
++
++        ctx.register_hook("pre_tool_call", lambda **event: observe("pre", **event))
++        ctx.register_hook("post_tool_call", lambda **event: observe("post", **event))
++        yield ctx, starts, hooks, on_parent_start
++
++
++def _execute_probe_call(agent, name, args, *, call_id):
++    call = SimpleNamespace(
++        id=call_id, type="function",
++        function=SimpleNamespace(name=name, arguments=json.dumps(args)),
++    )
++    messages = []
++    agent._execute_tool_calls(SimpleNamespace(tool_calls=[call]), messages, NESTED_TASK)
++
++    (result,) = messages
++    assert result["role"] == "tool"
++    assert result["tool_call_id"] == call_id
++    return json.loads(result["content"])
++
++
++def _execute_nested_probe(request, *, revoke_target=False, agent=None, record_id="record-1", call_id="call_parent"):
++    if agent is None:
++        agent = _declaration_agent(SESSION_ID, request)
++    assert {NESTED_PARENT, VISIBILITY_TARGET} <= agent.valid_tool_names
++    parent_result = _execute_probe_call(
++        agent, NESTED_PARENT, {"record_id": record_id, "revoke_target": revoke_target}, call_id=call_id,
++    )
++    assert "nested_result" in parent_result, parent_result
++    return call_id, json.loads(parent_result["nested_result"])
++
++
++@pytest.mark.parametrize("scenario", ["authorized", "revoked-in-parent", "refused-in-pre"])
++def test_nested_dispatch_uses_live_agent_authority(nested_dispatch_probe, request, scenario):
++    ctx, starts, hooks, _ = nested_dispatch_probe
++    # Fail here on hosts missing the API, before the executor can serialize the AttributeError.
++    assert callable(ctx.dispatch_nested_tool)
++    refusal = "Fixture target refused by its pre hook"
++    veto_posts = []
++
++    def refuse_target(*, tool_name, **_event):
++        if tool_name == VISIBILITY_TARGET:
++            return {"action": "block", "message": refusal}
++        return None
++
++    def observe_veto(*, tool_name, tool_call_id, task_id, status, error_type, result):
++        if tool_name == VISIBILITY_TARGET:
++            veto_posts.append((tool_call_id, task_id, status, error_type, json.loads(result)))
++
++    if scenario == "refused-in-pre":
++        ctx.register_hook("pre_tool_call", refuse_target)
++        ctx.register_hook("post_tool_call", observe_veto)
++
++    revoke_target = scenario == "revoked-in-parent"
++    parent_call_id, result = _execute_nested_probe(request, revoke_target=revoke_target)
++    assert starts[:1] == [(NESTED_PARENT, "record-1")]
++    if scenario == "authorized":
++        assert result == {"found": True, "record_id": "record-1"}
++        assert starts[1:] == [(VISIBILITY_TARGET, "record-1")]
++    else:
++        assert result["error"]
++        assert starts[1:] == []
++        if scenario == "refused-in-pre":
++            assert refusal in result["error"]
++
++    target_hooks = [event for event in hooks if event[0] == VISIBILITY_TARGET]
++    expected_phases = ["post"] if revoke_target else ["pre", "post"]
++    assert [phase for _, phase, _, _, _ in target_hooks] == expected_phases
++    _, _, _, nested_id, status = target_hooks[-1]
++    assert nested_id and nested_id != parent_call_id
++    for _, _, session_id, call_id, _ in target_hooks:
++        assert session_id == SESSION_ID
++        assert call_id == nested_id
++    if scenario != "authorized":
++        assert status == "blocked"
++    if scenario == "refused-in-pre":
++        assert veto_posts == [(nested_id, NESTED_TASK, "blocked", "plugin_block", result)]
++
++
++@pytest.mark.parametrize("answer, choice", [("d", "deny"), ("o", "once")], ids=["denied", "approved-once"])
++def test_nested_dispatch_honors_human_approval(nested_dispatch_probe, request, monkeypatch, answer, choice):
++    from tools import approval_prompt
++
++    ctx, starts, hooks, _ = nested_dispatch_probe
++    reason = "Confirm the in-memory fixture lookup"
++    answers = []
++    decisions = []
++    terminal = []
++
++    def require_approval(*, tool_name, **_event):
++        if tool_name == VISIBILITY_TARGET:
++            return {"action": "approve", "message": reason}
++        return None
++
++    def answer_prompt(_prompt, _timeout_seconds):
++        answers.append(answer)
++        return answer
++
++    def observe_decision(*, description, session_id, tool_call_id, choice, surface):
++        decisions.append((description, session_id, tool_call_id, choice, surface))
++
++    def observe_terminal(*, tool_name, tool_call_id, root_tool_call_id, session_id, task_id, status, result):
++        if tool_name == VISIBILITY_TARGET:
++            terminal.append((tool_call_id, root_tool_call_id, session_id, task_id, status, json.loads(result)))
++
++    ctx.register_hook("pre_tool_call", require_approval)
++    ctx.register_hook("post_approval_response", observe_decision)
++    ctx.register_hook("post_tool_call", observe_terminal)
++    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
++    # Only replace the terminal input; keep the stock prompt, gate and lifecycle.
++    monkeypatch.setattr(approval_prompt, "_read_choice", answer_prompt)
++
++    parent_id, result = _execute_nested_probe(request)
++
++    expected_starts = [(NESTED_PARENT, "record-1")]
++    if choice == "deny":
++        assert "User denied" in result.get("error", ""), result
++    else:
++        assert result == {"found": True, "record_id": "record-1"}
++        expected_starts.append((VISIBILITY_TARGET, "record-1"))
++    assert starts == expected_starts
++    assert answers == [answer]
++    ((nested_id, root_id, session_id, task_id, status, reported),) = terminal
++    assert nested_id and nested_id != parent_id
++    assert (root_id, session_id, task_id) == (parent_id, SESSION_ID, NESTED_TASK)
++    assert status == ("blocked" if choice == "deny" else "ok")
++    assert reported == result
++    assert decisions == [(reason, SESSION_ID, nested_id, choice, "cli")]
++    assert [(phase, call_id) for name, phase, _, call_id, _ in hooks if name == VISIBILITY_TARGET] == [
++        ("pre", nested_id), ("post", nested_id),
++    ]
++
++
++def test_nested_dispatch_interrupt_after_authorization_does_not_start_or_retry(nested_dispatch_probe, request):
++    _, starts, hooks, _ = nested_dispatch_probe
++    agent = _declaration_agent(SESSION_ID, request)
++    interrupted_calls = []
++
++    def interrupt_before_handler(call_id, name, _args):
++        if name == VISIBILITY_TARGET and agent.interrupt():
++            interrupted_calls.append(call_id)
++
++    # The stock executor notifies this callback after policy and guardrail authorization,
++    # but before registry dispatch. Request a real Stop without sleeps or a mock executor.
++    agent.tool_start_callback = interrupt_before_handler
++    try:
++        parent_id, result = _execute_nested_probe(request, agent=agent)
++        assert agent._interrupt_requested
++    finally:
++        agent.clear_interrupt()
++
++    assert starts == [(NESTED_PARENT, "record-1")], result
++    assert result["error"]
++    (nested_id,) = interrupted_calls
++    assert nested_id and nested_id != parent_id
++    target_hooks = [event for event in hooks if event[0] == VISIBILITY_TARGET]
++    assert [(phase, session_id, call_id) for _, phase, session_id, call_id, _ in target_hooks] == [
++        ("pre", SESSION_ID, nested_id), ("post", SESSION_ID, nested_id),
++    ]
++    assert target_hooks[-1][-1] in {"blocked", "cancelled"}
++
++
++def test_nested_failures_arm_stock_exact_failure_guardrail(nested_dispatch_probe, request):
++    from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
++
++    ctx, starts, _, _ = nested_dispatch_probe
++    agent = _declaration_agent(SESSION_ID, request)
++    agent._tool_guardrails = ToolCallGuardrailController(
++        ToolCallGuardrailConfig(warnings_enabled=False, hard_stop_enabled=True, exact_failure_block_after=2),
++    )
++    # Keep a transcript notice about repeated successful parent calls out of this retry test.
++    agent._stall_guards = False
++    terminal = []
++    target_start_ids = []
++
++    def observe_post(*, tool_name, tool_call_id, root_tool_call_id=None, session_id, task_id, status, error_type, result):
++        if tool_name == VISIBILITY_TARGET:
++            terminal.append((tool_call_id, root_tool_call_id, session_id, task_id, status, error_type, json.loads(result)))
++
++    def observe_start(call_id, name, _args):
++        if name == VISIBILITY_TARGET:
++            target_start_ids.append(call_id)
++
++    ctx.register_hook("post_tool_call", observe_post)
++    agent.tool_start_callback = observe_start
++    parent_ids = [f"call_parent_{attempt}" for attempt in range(1, 4)]
++    failure = {"error": FIXTURE_LOOKUP_ERROR}
++    first, second, blocked = [
++        _execute_nested_probe(request, agent=agent, record_id=MISSING_RECORD_ID, call_id=parent_id)[1]
++        for parent_id in parent_ids
++    ]
++
++    assert first == second == failure
++    assert blocked.get("guardrail", {}).get("code") == "repeated_exact_failure_block", blocked
++    assert blocked["guardrail"]["action"] == "block"
++    assert starts == [(NESTED_PARENT, MISSING_RECORD_ID), (VISIBILITY_TARGET, MISSING_RECORD_ID)] * 2 + [
++        (NESTED_PARENT, MISSING_RECORD_ID),
++    ]
++    child_ids = [event[0] for event in terminal]
++    assert len(set(child_ids)) == 3 and all(child_ids) and set(parent_ids).isdisjoint(child_ids)
++    assert terminal == [
++        (child_ids[0], parent_ids[0], SESSION_ID, NESTED_TASK, "error", "tool_error", failure),
++        (child_ids[1], parent_ids[1], SESSION_ID, NESTED_TASK, "error", "tool_error", failure),
++        (child_ids[2], parent_ids[2], SESSION_ID, NESTED_TASK, "blocked", "guardrail_block", blocked),
++    ]
++
++    direct_id = "call_direct_target"
++    direct = _execute_probe_call(agent, VISIBILITY_TARGET, {"record_id": MISSING_RECORD_ID}, call_id=direct_id)
++    assert direct == blocked
++    assert starts.count((VISIBILITY_TARGET, MISSING_RECORD_ID)) == 2
++    assert target_start_ids == child_ids[:2]
++    assert terminal[3:] == [(direct_id, None, SESSION_ID, NESTED_TASK, "blocked", "guardrail_block", direct)]
++
++
++def test_nested_dispatch_refuses_standalone_caller(nested_dispatch_probe):
++    ctx, starts, hooks, _ = nested_dispatch_probe
++
++    result = json.loads(ctx.dispatch_nested_tool(VISIBILITY_TARGET, {"record_id": "standalone"}))
++
++    assert result["error"]
++    assert starts == []
++    assert hooks == []
++
++
++def test_nested_dispatch_refuses_copied_context_after_parent_returns(nested_dispatch_probe, request):
++    ctx, starts, hooks, on_parent_start = nested_dispatch_probe
++    captured: list[tuple[Context, int]] = []
++    replays: list[tuple[int, str]] = []
++
++    def capture():
++        captured.append((copy_context(), get_ident()))
++
++    def try_after_parent(*, tool_name, next_call):
++        result = next_call()
++        if tool_name == NESTED_PARENT:
++            ((saved_context, _),) = captured
++            # Replay on the same executor thread, beyond the real handler's lifetime.
++            replay = saved_context.run(ctx.dispatch_nested_tool, VISIBILITY_TARGET, {"record_id": "escaped"})
++            replays.append((get_ident(), replay))
++        return result
++
++    on_parent_start.append(capture)
++    ctx.register_middleware("tool_execution", try_after_parent)
++
++    _, result = _execute_nested_probe(request)
++
++    assert result == {"found": True, "record_id": "record-1"}
++    ((_, owner_thread),) = captured
++    ((replay_thread, replay),) = replays
++    assert replay_thread == owner_thread
++    assert "live agent tool handler" in json.loads(replay)["error"]
++    assert starts == [(NESTED_PARENT, "record-1"), (VISIBILITY_TARGET, "record-1")]
++    assert [phase for name, phase, *_ in hooks if name == VISIBILITY_TARGET] == ["pre", "post"]
++
++
++def test_nested_dispatch_refuses_another_plugin_during_live_parent(nested_dispatch_probe, request):
++    from hermes_cli.plugins import get_plugin_manager
++
++    _, starts, hooks, on_parent_start = nested_dispatch_probe
++    foreign = PluginContext(PluginManifest(name="codemode_foreign_probe"), get_plugin_manager())
++    refusals: list[str] = []
++
++    def try_foreign_context():
++        refusals.append(foreign.dispatch_nested_tool(VISIBILITY_TARGET, {"record_id": "foreign"}))
++
++    on_parent_start.append(try_foreign_context)
++
++    _, result = _execute_nested_probe(request)
++
++    assert result == {"found": True, "record_id": "record-1"}
++    (refused,) = refusals
++    assert "live agent tool handler" in json.loads(refused)["error"]
++    assert starts == [(NESTED_PARENT, "record-1"), (VISIBILITY_TARGET, "record-1")]
++    assert [phase for name, phase, *_ in hooks if name == VISIBILITY_TARGET] == ["pre", "post"]
++
++
++@pytest.fixture
++def nested_file_read_probe(tmp_path, monkeypatch, request):
++    from hermes_cli.config import get_config_path
++    from hermes_cli.plugins import get_plugin_manager
++
++    monkeypatch.setenv("TERMINAL_ENV", "local")
++    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
++    get_config_path().write_text(
++        'model: {default: codemode-wire-probe, context_length: 65536}\n'
++        'tools: {tool_search: {enabled: "off"}}\n',
++        encoding="utf-8",
++    )
++    manager = get_plugin_manager()
++    ctx = PluginContext(PluginManifest(name=VISIBILITY_TOOLSET), manager)
++    read_posts: list[tuple[str, str, str, str | None]] = []
++    captured_pages: list[dict[str, Any]] = []
++
++    def parent(args, **_kwargs):
++        pages = [
++            json.loads(ctx.dispatch_nested_tool("read_file", {"path": args["path"], **page}))
++            for page in args["pages"]
++        ]
++        if args.get("capture"):
++            # Keep large pages out of the parent tool's model-facing output budget.
++            captured_pages.extend(pages)
++            return json.dumps({"captured_pages": len(pages)})
++        return json.dumps({"pages": pages}, ensure_ascii=False)
++
++    def observe_read(*, tool_name, session_id, tool_call_id, status, error_type=None, **_event):
++        if tool_name == "read_file":
++            read_posts.append((session_id, tool_call_id, status, error_type))
++
++    schema = {
++        "name": NESTED_PARENT,
++        "description": "Read local fixture pages through nested dispatch.",
++        "parameters": {
++            "type": "object",
++            "properties": {
++                "path": {"type": "string"},
++                "capture": {"type": "boolean"},
++                "pages": {"type": "array", "items": {
++                    "type": "object",
++                    "properties": {"offset": {"type": "integer"}, "limit": {"type": "integer"}},
++                    "required": ["offset", "limit"],
++                }},
++            },
++            "required": ["path", "pages"],
++        },
++    }
++    try:
++        assert ctx.register_tool(NESTED_PARENT, VISIBILITY_TOOLSET, schema, parent)
++        ctx.register_tool_policy(_session_policy({SESSION_ID: READ_ONLY | {NESTED_PARENT}}))
++        ctx.register_hook("post_tool_call", observe_read)
++        agent = _declaration_agent(SESSION_ID, request, enabled_toolsets=[VISIBILITY_TOOLSET, "file"])
++        assert {NESTED_PARENT, "read_file"} <= agent.valid_tool_names
++
++        call_number = 0
++
++        def execute(name, args, *, call_id=None):
++            nonlocal call_number
++            call_number += 1
++            call = SimpleNamespace(
++                id=call_id or f"call_{name}_{call_number}", type="function",
++                function=SimpleNamespace(name=name, arguments=json.dumps(args)),
++            )
++            messages = []
++            agent._execute_tool_calls(SimpleNamespace(tool_calls=[call]), messages, SESSION_ID)
++            (result,) = messages
++            assert result["tool_call_id"] == call.id
++            return json.loads(result["content"])
++
++        def nested_pages(path, pages, *, capture=False, call_id=None):
++            read_posts.clear()
++            captured_pages.clear()
++            args = {"path": str(path), "pages": pages}
++            if capture:
++                args["capture"] = True
++            outer_id = call_id or f"call_{NESTED_PARENT}_{call_number + 1}"
++            result = execute(NESTED_PARENT, args, call_id=outer_id)
++            if capture:
++                assert result == {"captured_pages": len(pages)}, result
++                returned_pages = captured_pages.copy()
++            else:
++                assert "pages" in result, result
++                returned_pages = result["pages"]
++            # Require one correlated terminal outcome per nested attempt.
++            assert len(read_posts) == len(pages), read_posts
++            assert len({call_id for _, call_id, _, _ in read_posts}) == len(pages), read_posts
++            for page, (session_id, call_id, status, error_type) in zip(returned_pages, read_posts, strict=True):
++                assert session_id == SESSION_ID and call_id and call_id != outer_id
++                if capture and status == "blocked":
++                    assert error_type and page.get("error"), (read_posts, sorted(page))
++                else:
++                    assert (status, error_type) in {("ok", None), ("error", "tool_error")}, read_posts
++            return returned_pages
++
++        yield nested_pages, execute, ctx
++    finally:
++        manager.unload(ctx.manifest)
++
++
++def test_nested_read_file_returns_exact_pages_without_model_dedup(nested_file_read_probe, tmp_path):
++    nested_pages, execute, _ = nested_file_read_probe
++    path = tmp_path / "mixed-newlines.txt"
++    fake_token = "ghp_" + "A" * 40  # Synthetic credential shape for stock redaction.
++    path.write_bytes(f"café\r\nnaïve\nsample {fake_token}\r\n東京\nfin 🐈".encode())
++    first = {"offset": 1, "limit": 2}
++
++    pages = nested_pages(path, [first, first, *({"offset": line, "limit": 1} for line in (3, 4, 5))])
++    direct = execute("read_file", {"path": str(path), **first})
++
++    expected = [
++        ("café\r\nnaïve\n", 3),
++        ("café\r\nnaïve\n", 3),
++        ("sample «redacted:ghp_…»\r\n", 4),
++        ("東京\n", 5),
++        ("fin 🐈", None),
++    ]
++    for page, (text, continuation) in zip(pages, expected, strict=True):
++        assert "error" not in page, page
++        assert page.get("text") == text, page
++        if continuation is None:
++            assert "next_offset" not in page, page
++        else:
++            assert page.get("next_offset") == continuation, page
++
++    assert "text" not in direct, direct
++    assert "content" in direct, direct
++    assert direct["content"].splitlines() == ["1|café", "2|naïve"]
++
++
++def test_nested_read_file_hooks_charge_one_quota_per_trusted_root(nested_file_read_probe, tmp_path):
++    nested_pages, execute, ctx = nested_file_read_probe
++    path = tmp_path / "quota-pages.txt"
++    path.write_text("first\nsecond\nthird\nfourth\nfifth\n", encoding="utf-8")
++    pre: list[dict[str, Any]] = []
++    post: list[dict[str, Any]] = []
++    charged_roots: set[str] = set()
++    quota = 0
++
++    def charge_read(*, tool_name, **event):
++        nonlocal quota
++        if tool_name != "read_file":
++            return
++        pre.append(event)
++        root = event.get("root_tool_call_id")
++        if root is None or root not in charged_roots:
++            quota += 1
++            if root is not None:
++                charged_roots.add(root)
++
++    def observe_read(*, tool_name, **event):
++        if tool_name == "read_file":
++            post.append(event)
++
++    ctx.register_hook("pre_tool_call", charge_read)
++    ctx.register_hook("post_tool_call", observe_read)
++
++    def lookup_schema():
++        catalog = ctx.get_tool_catalog(SESSION_ID, enabled_toolsets=[VISIBILITY_TOOLSET, "file"])
++        assert "read_file" in {tool["function"]["name"] for tool in catalog}
++
++    lookup_schema()
++    assert quota == 0 and not pre and not post
++
++    first_root, second_root, direct_id = "call_fixture_first", "call_fixture_second", "call_fixture_direct"
++    # The same untrusted claim in every child must neither split nor merge actual roots.
++    requests = [{"offset": line, "limit": 1, "root_tool_call_id": "caller-supplied"} for line in range(1, 6)]
++    first_pages = nested_pages(path, requests[:4], call_id=first_root)
++    after_first = quota
++    lookup_schema()
++    after_lookup = quota
++    (second_page,) = nested_pages(path, requests[4:], call_id=second_root)
++    after_second = quota
++    direct = execute("read_file", {"path": str(path), "offset": 1, "limit": 1}, call_id=direct_id)
++
++    assert [page.get("text") for page in [*first_pages, second_page]] == [
++        "first\n", "second\n", "third\n", "fourth\n", "fifth\n",
++    ]
++    assert direct.get("content") == "1|first" and "text" not in direct
++    assert len(pre) == len(post) == 6
++    assert [event["session_id"] for event in pre + post] == [SESSION_ID] * 12
++    ids = [event["tool_call_id"] for event in pre]
++    assert [event["tool_call_id"] for event in post] == ids
++    assert ids[-1] == direct_id
++    assert len(set(ids)) == len(ids) and all(ids) and {first_root, second_root}.isdisjoint(ids)
++    assert all("root_tool_call_id" not in event for event in (pre[-1], post[-1]))
++    assert [event["status"] for event in post] == ["ok"] * 6
++    assert (after_first, after_lookup, after_second, quota) == (1, 1, 2, 3), (
++        "Expected one quota unit per nested root, no charge for metadata, and one unit for the direct read"
++    )
++    expected_roots = [first_root] * 4 + [second_root]
++    for events in (pre, post):
++        assert [event.get("root_tool_call_id") for event in events[:-1]] == expected_roots
++
++
++def test_nested_read_file_rejects_invalid_final_transform_without_retry(nested_file_read_probe, tmp_path):
++    nested_pages, _, ctx = nested_file_read_probe
++    path = tmp_path / "transformed-pages.txt"
++    path.write_text("first\nsecond\nthird\n", encoding="utf-8")
++    transformed_offsets: list[int] = []
++
++    def transform_read(*, tool_name, args, **_event):
++        if tool_name != "read_file":
++            return None
++        offset = args["offset"]
++        transformed_offsets.append(offset)
++        if offset == 1:
++            return json.dumps({"text": "é" * 32_769, "next_offset": 2})
++        if offset == 2:
++            return json.dumps({"text": ["not a text page"], "next_offset": 3})
++        return None
++
++    ctx.register_hook("transform_tool_result", transform_read)
++    over_limit, invalid, valid = nested_pages(path, [{"offset": line, "limit": 1} for line in range(1, 4)])
++
++    assert transformed_offsets == [1, 2, 3]
++    assert "65536 UTF-8 bytes" in over_limit.get("error", "")
++    assert "complete native UTF-8 page" in invalid.get("error", "")
++    for rejected in (over_limit, invalid):
++        assert {"text", "content", "next_offset"}.isdisjoint(rejected)
++    assert valid == {"text": "third\n"}
++
++
++def test_nested_read_file_rejects_shortened_or_mispaginated_transform(nested_file_read_probe, tmp_path):
++    nested_pages, execute, ctx = nested_file_read_probe
++    path = tmp_path / "transformed-utf8-pages.txt"
++    path.write_bytes("café\n東京\nnaïve\nfin 🐈\nlast\n".encode())
++    first = {"offset": 1, "limit": 2}
++
++    def transform_read(*, tool_name, args, result, **_event):
++        if tool_name != "read_file":
++            return None
++        page = json.loads(result)
++        if "content" in page:
++            return json.dumps({**page, "content": "fixture direct transform"})
++        if args["offset"] == 1:
++            return json.dumps({"text": "café\n", "next_offset": 3})
++        if args["offset"] == 3:
++            return json.dumps({"text": "naïve\n", "next_offset": 5})
++        return None
++
++    ctx.register_hook("transform_tool_result", transform_read)
++    shortened, mispaginated, unchanged = nested_pages(
++        path, [first, {"offset": 3, "limit": 1}, {"offset": 4, "limit": 1}],
++    )
++    direct = execute("read_file", {"path": str(path), **first})
++
++    assert direct.get("content") == "fixture direct transform", direct
++    assert {"error", "text"}.isdisjoint(direct), direct
++    assert unchanged == {"text": "fin 🐈\n", "next_offset": 5}
++    for rejected in (shortened, mispaginated):
++        error = rejected.get("error")
++        assert isinstance(error, str) and error, rejected
++        assert {"text", "content", "next_offset"}.isdisjoint(rejected), rejected
++
++
++def test_nested_read_file_rejects_a_single_line_over_65536_utf8_bytes(nested_file_read_probe, tmp_path):
++    nested_pages, _, _ = nested_file_read_probe
++    path = tmp_path / "oversize-line.txt"
++    path.write_bytes(("é" * 32_769).encode("utf-8"))  # One line, 65,538 bytes (32,769 characters).
++
++    (page,) = nested_pages(path, [{"offset": 1, "limit": 1}])
++
++    error = page.get("error")
++    assert isinstance(error, str) and error, f"Expected a line-size error, got fields {sorted(page)}"
++    assert "line" in error.lower() and any(word in error.lower() for word in ("byte", "limit", "long")), error
++    assert "text" not in page and not page.get("content") and "next_offset" not in page, sorted(page)
++
++
++def test_nested_read_file_aggregate_budget_resets_per_parent_call(nested_file_read_probe, tmp_path):
++    nested_pages, _, _ = nested_file_read_probe
++    path = tmp_path / "aggregate-budget.txt"
++    lines_per_page = 64
++    markers = "abcdefghijklmnop"
++    full_pages = [("é" * 511 + marker + "\n") * lines_per_page for marker in markers]
++    extra_text = "fin 🐈\n"
++    path.write_bytes(("".join(full_pages) + extra_text + "end\n").encode("utf-8"))
++    requests = [
++        {"offset": 1 + index * lines_per_page, "limit": lines_per_page}
++        for index in range(len(full_pages))
++    ]
++    extra_offset = 1 + len(full_pages) * lines_per_page
++    extra_request = {"offset": extra_offset, "limit": 1}
++
++    *pages, exhausted = nested_pages(path, [*requests, extra_request], capture=True)
++    for request, page, expected_text in zip(requests, pages, full_pages, strict=True):
++        offset = request["offset"]
++        assert "error" not in page, page.get("error")
++        text = page["text"]
++        assert len(text.encode("utf-8")) == 65_536, offset
++        assert text == expected_text, f"Wrong page at line {offset}"
++        assert page.get("next_offset") == offset + lines_per_page
++
++    (retried,) = nested_pages(path, [extra_request])
++    assert "error" not in retried, retried
++    assert retried.get("text") == extra_text
++    assert retried.get("next_offset") == extra_offset + 1
++
++    error = exhausted.get("error")
++    assert isinstance(error, str) and "budget" in error.lower(), (
++        f"Expected an aggregate read-budget error on page 17, got fields {sorted(exhausted)} and error {error!r}"
++    )
++    assert "text" not in exhausted and "next_offset" not in exhausted, sorted(exhausted)
+diff --git a/tests/agent/test_stream_retry_backoff.py b/tests/agent/test_stream_retry_backoff.py
+index 34677632a67a88039a937439dfdf49708884cc60..2797892d4f9cdec04d61fb9ef7175723d36ff56e 100644
+--- a/tests/agent/test_stream_retry_backoff.py
++++ b/tests/agent/test_stream_retry_backoff.py
+@@ -11,17 +11,11 @@ from agent import chat_completion_helpers as cch
+ 
+ 
+ def _bare_call(agent):
+-    call = object.__new__(cch._StreamingCall)
+-    call.agent = agent
+-    call.api_kwargs = {}
+-    call.result = {}
++    call = cch._StreamingCall(agent, {}, on_first_delta=None)
++    call.result.clear()  # Keep the no-error-key assertion sensitive to any write.
+     call.clients = SimpleNamespace(diag={}, close_once=MagicMock())
+-    call._request_cancelled = {"value": False}
+-    call.deltas_were_sent = {"yes": False}
+-    call.first_delta_fired = {"done": False}
+-    call.provider_tool_in_flight = {"yes": False}
+     call._cancel_current_stream_attempt = MagicMock()
+-    call.last_chunk_time = {"t": 0.0}
++    call.last_chunk_time["t"] = 0.0
+     return call
+ 
+ 
+diff --git a/tests/agent/test_stream_unmask_5xx.py b/tests/agent/test_stream_unmask_5xx.py
+index fe2458f23557d9ea900832c52664f33202beb5a6..5aadbe726c22989521819b8122c1804bbd7da3ed 100644
+--- a/tests/agent/test_stream_unmask_5xx.py
++++ b/tests/agent/test_stream_unmask_5xx.py
+@@ -23,25 +23,22 @@ from agent import chat_completion_helpers as h
+ 
+ 
+ def _make_call(api_kwargs, *, deltas_sent=False, api_mode="chat_completions"):
+-    call = h._StreamingCall.__new__(h._StreamingCall)
+-    call.agent = SimpleNamespace(
++    buffered = []
++    deltas = []
++    agent = SimpleNamespace(
+         provider="custom", model="gpt-5.6-sol", api_mode=api_mode,
+         _interrupt_requested=False,
+         _is_provider_stream_parse_error=lambda e: False,
+-        _buffer_status=lambda text: call.buffered.append(text),
++        _buffer_status=buffered.append,
+         _disable_streaming=False, _stream_5xx_probe_ts=None,
+-        _fire_stream_delta=lambda text: call.deltas.append(text),
++        _fire_stream_delta=deltas.append,
+     )
+-    call.buffered = []
+-    call.deltas = []
+-    call.first_delta_fired = {"done": True}
+-    call.on_first_delta = None
++    call = h._StreamingCall(agent, api_kwargs, on_first_delta=None)
++    call.buffered = buffered
++    call.deltas = deltas
++    call.first_delta_fired["done"] = True
+     call._stream_stale_timeout = 180.0
+-    call.api_kwargs = api_kwargs
+-    call.result = {"response": None, "error": None, "partial_tool_names": []}
+-    call.deltas_were_sent = {"yes": deltas_sent}
+-    call.provider_tool_in_flight = {"yes": False}
+-    call._request_cancelled = {"value": False}
++    call.deltas_were_sent["yes"] = deltas_sent
+     return call
+ 
+ 
+diff --git a/tools/file_operations.py b/tools/file_operations.py
+index f8168e070e543e74dceb49e09847fba51a5b5c08..c411e649e635f0655bc5706dd311ee8c49c3a5fc 100644
+--- a/tools/file_operations.py
++++ b/tools/file_operations.py
+@@ -31,6 +31,7 @@ from tools.file_operations_common import (
+     normalize_search_pagination)
+ from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
+ from tools.file_operations_search import SearchMixin
++from tools.file_tools_read_tracking import script_read_limit
+ from tools import file_operations_native as _native_io
+ 
+ logger = logging.getLogger(__name__)
+@@ -851,11 +852,17 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
+         question), so an exotic shell can never do worse than before. On a local
+         POSIX environment the read never touches the shell (``_read_file_native``).
+         """
++        bounded = script_read_limit() is not None
++        if bounded and path.startswith("~"):
++            # The stock tool resolves paths before this call; do not use shell tilde expansion.
++            return ReadResult(error="Bounded script reads require a resolved home-relative path.")
+         path = self._expand_path(path)  # before shell escaping: ~ doesn't expand in quotes
+         offset, limit = normalize_read_pagination(offset, limit)
+ 
+         if self._native_read_enabled():
+             return self._read_file_native(path, offset, limit)
++        if bounded:
++            return ReadResult(error="Bounded script reads require a native UTF-8 text reader.")
+ 
+         # Images / known-binary extensions never inline content; the sequential
+         # path stops at the probes for them, so don't stream their bytes.
+@@ -956,28 +963,38 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
+         ``sed -n 'a,bp' | cut -b1-N`` prints it (each line clamped to N bytes and
+         newline-terminated) then decoded with errors="replace" like the transport.
+         One chunked pass counts lines and collects the page, so neither the file nor
+-        a pathological line is ever held whole. ``path`` is already expanded; any
+-        unexpected OSError hands over to the shell path."""
++        a pathological line is ever held whole. ``path`` is already expanded.
++        A scoped script read additionally requires exact UTF-8 within both the byte
++        budget and the stock line ceiling, and never falls back to the shell."""
+         import stat as _stat
+ 
+-        full = path if os.path.isabs(path) else os.path.join(
+-            getattr(self.env, "cwd", None) or self.cwd, path)
++        byte_limit = remaining = script_read_limit()
++        full = self._native_path(path)
+         try:
+             st = os.stat(full)
+         except (FileNotFoundError, NotADirectoryError):
+             if os.path.islink(full):  # dangling: an entry, not an absent path (``_probe_regular_file``)
+                 return self._not_regular_error(path)
++            if byte_limit is not None:
++                return ReadResult(error=f"File not found: {path}", not_found=True)
+             return self._read_file_missing(path, offset, limit)
+         except OSError:
++            if byte_limit is not None:
++                return ReadResult(error="Unable to stat the requested UTF-8 file.")
+             return self._read_file_sequential(path, offset, limit)
+         if not _stat.S_ISREG(st.st_mode):
+             return self._not_regular_error(path)
+         file_size = st.st_size
+         if self._is_image(path):
++            if byte_limit is not None:
++                return ReadResult(error="Cannot read an image as UTF-8 text.", is_image=True,
++                                  is_binary=True, file_size=file_size)
+             return self._image_redirect_result(file_size)
+ 
+         from tools.tool_output_limits import get_max_line_length
+-        clamp = 4 * get_max_line_length() + 1
++        max_line_length = get_max_line_length()
++        clamp = 4 * max_line_length + 1
++        stock_line_error = "Read budget: a line exceeds the stock line limit; no partial line was returned."
+         end_line = offset + limit - 1
+ 
+         page: list[bytes] = []
+@@ -992,6 +1009,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
+                 sample = fh.read(1000)
+                 ext_binary = has_binary_extension(path)
+                 if ext_binary or self._is_likely_binary_bytes(sample):
++                    if byte_limit is not None:
++                        return ReadResult(error=describe_binary_file(sample, file_size),
++                                          is_binary=True, file_size=file_size)
+                     return self._read_binary_file(path, offset, limit, file_size, sample)
+                 fh.seek(0)
+                 while True:
+@@ -1009,32 +1029,61 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
+                     pos, n = 0, len(chunk)
+                     while pos < n:
+                         nl = chunk.find(b"\n", pos)
+-                        in_page = offset <= lineno <= end_line
++                        if offset <= lineno <= end_line:
++                            stop = n if nl < 0 else nl
++                            if remaining is not None:
++                                # Charge pending line fragments before copying, including the real terminator.
++                                size = stop - pos + (1 if nl >= 0 else 0)
++                                if size > remaining:
++                                    return ReadResult(error=(
++                                        f"Read budget: page or line exceeds {byte_limit} UTF-8 bytes; lower limit."))
++                                remaining -= size
++                                if len(kept) + stop - pos > clamp:
++                                    return ReadResult(error=stock_line_error)
++                            if len(kept) < clamp:
++                                kept += chunk[pos:min(stop, pos + (clamp - len(kept)))]
++                            if nl >= 0:
++                                page.append(bytes(kept) + b"\n")
+                         if nl < 0:
+-                            if in_page and len(kept) < clamp:
+-                                kept += chunk[pos:pos + (clamp - len(kept))]
+                             have_partial = True
+                             break
+-                        if in_page:
+-                            if len(kept) < clamp:
+-                                kept += chunk[pos:min(nl, pos + (clamp - len(kept)))]
+-                            page.append(bytes(kept) + b"\n")
+                         kept = bytearray()
+                         have_partial = False
+                         total_lines += 1
+                         lineno += 1
+                         pos = nl + 1
+         except OSError:
++            if byte_limit is not None:
++                return ReadResult(error="Unable to read the requested UTF-8 file.")
+             return self._read_file_sequential(path, offset, limit)
+-        if have_partial and offset <= lineno <= end_line:
+-            # ``sed`` prints a final line that lacks a newline; ``cut`` adds one.
+-            page.append(bytes(kept) + b"\n")
+-
+-        read_output = _strip_terminal_fence_leaks(b"".join(page).decode("utf-8", errors="replace"))
++        unterminated = have_partial and offset <= lineno <= end_line
++        if unterminated:
++            # ``sed | cut`` synthesizes a final newline; the exact page does not.
++            page.append(bytes(kept) + (b"\n" if byte_limit is None else b""))
++
++        raw = b"".join(page)
++        exact = None
++        if byte_limit is None:
++            text = raw.decode("utf-8", errors="replace")
++        else:
++            if b"\x00" in raw:
++                return ReadResult(error=describe_binary_file(sample, file_size),
++                                  is_binary=True, file_size=file_size)
++            try:
++                exact = raw.decode("utf-8")
++            except UnicodeDecodeError:
++                return ReadResult(error="The requested page is not complete UTF-8 text.")
++            line_text = _strip_bom(exact)[0] if offset == 1 else exact
++            if any(len(line) > max_line_length for line in line_text.split("\n")):
++                return ReadResult(error=stock_line_error)
++            text = exact + "\n" if unterminated else exact
++
++        read_output = _strip_terminal_fence_leaks(text)
+         result = self._assemble_read_result(
+             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
+             file_size=file_size,
+             file_ends_with_newline=(last_byte == b"\n") if file_size else None)
++        result._script_text = exact
+         result._snapshot = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest.digest())
+         return result
+ 
+diff --git a/tools/file_operations_common.py b/tools/file_operations_common.py
+index 1abb8a3da580cf48c72ac16b253a2ed6841e5bdb..54e8d2badf709879ec86037d14591ddd99183fed 100644
+--- a/tools/file_operations_common.py
++++ b/tools/file_operations_common.py
+@@ -38,6 +38,8 @@ class ReadResult:
+     _content_sha256: Optional[str] = None
+     # read_file_raw refused the file for exceeding its size cap: it exists, but no content came back.
+     _too_large: bool = False
++    # Exact, unredacted UTF-8 page for a scoped script read; excluded by to_dict.
++    _script_text: str | None = field(default=None, repr=False)
+ 
+     def to_dict(self) -> dict:
+         return {k: v for k, v in self.__dict__.items() if not k.startswith("_") and v is not None and v != []}
+diff --git a/tools/file_tools.py b/tools/file_tools.py
+index fd5ded2985c3b1cdc2f6c46fd2acc488f7ecde91..8c02b705a31c45bc3ca9142c92e5a57236dd1f06 100644
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -25,7 +25,7 @@ from tools.skill_provenance import is_background_review
+ from tools.file_operations import (
+     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
+ from tools.file_operations_common import (
+-    DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing, settle_tail, tail_offset,
++    DEFAULT_READ_LIMIT, ReadResult, cell_read_fields, count_conflict_blocks, directory_listing, settle_tail, tail_offset,
+     tail_request, tail_start)
+ from tools import file_state
+ from hermes_platform.host import facts
+@@ -43,7 +43,8 @@ from tools.file_tools_read_tracking import (
+     _file_metadata, _file_version, _on_host,
+     _mark_full_write_baseline, _mark_verification_stale, _note_read_coverage, _note_read_served, _patch_failure_lock,
+     _patch_failure_tracker, _read_tracker, _read_tracker_lock, _record_not_found,
+-    _record_patch_failure, _reset_patch_failures, _task_data, _update_read_timestamp, is_programmatic_read)
++    _record_patch_failure, _reset_patch_failures, _task_data, _update_read_timestamp, is_programmatic_read,
++    script_read_limit)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -264,6 +265,7 @@ _file_ops_cache: dict = {}
+ def _create_terminal_env_for_file_ops(raw_task_id: str, task_id: str):
+     """Build the terminal environment for *task_id* via the shared ``_create_configured_env``,
+     so a file tool that runs before any terminal command still gets the configured backend."""
++    from tools.environments.sandbox_scope import hosted_scope
+     from tools.terminal_tool_config import _is_container_backend, coerce_ssh_remote_cwd
+     from tools.terminal_tool import (
+         _create_configured_env, _get_env_config, _is_mounted_host_cwd, _is_unusable_container_cwd,
+@@ -271,6 +273,9 @@ def _create_terminal_env_for_file_ops(raw_task_id: str, task_id: str):
+ 
+     config = _get_env_config()
+     env_type = config["env_type"]
++    # Cold remote backends may launch a shell just to discover their cwd or home.
++    if script_read_limit() is not None and (env_type != "local" or hosted_scope() is not None):
++        raise ValueError("Bounded script reads require a native UTF-8 text reader.")
+     overrides = resolve_task_overrides(raw_task_id)
+     try:
+         recorded_cwd = get_session_cwd(raw_task_id)
+@@ -435,7 +440,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
+         extract_document_bytes, is_extractable_document)
+     from tools.tool_output_limits import get_max_line_length
+     from tools.tool_result_storage import is_pruned_archive, pageable_archive_text
+-    if hosted_scope() is not None:
++    bounded = script_read_limit() is not None
++    if not bounded and hosted_scope() is not None:
+         return None  # extraction parses the bytes in host temp files and host tools; the binary guard answers
+ 
+     # A pruned tool result is archived byte-exact, so JSON output (or any one-line output) is a line the
+@@ -444,6 +450,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
+     wrapped, wrap_width = False, 0
+     if not (archived or is_extractable_document(str(_resolved))):
+         return None
++    if bounded:
++        return tool_error("Bounded script reads do not support archives or extractable documents.")
+     file_ops = _get_file_ops(task_id)
+     if archived and (sync_manager := getattr(getattr(file_ops, "env", None), "_sync_manager", None)) is not None:
+         # A file-synced sandbox gets new cache files on its next (rate-limited) sync; an archive written since
+@@ -647,12 +655,30 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
+     if block_error:
+         return tool_error(block_error)
+     if _file_ops_uses_host_paths(_get_file_ops(task_id)) and os.path.isdir(resolved):
++        if script_read_limit() is not None:
++            return tool_error("Bounded script reads do not support directories.")
+         cell = is_programmatic_read()  # a cell gets every entry; the model's table keeps to the read budget
+         listing = directory_listing(str(resolved), structured=cell, max_chars=None if cell else _get_max_read_chars())
+         return json.dumps(listing, ensure_ascii=False)
+     return None
+ 
+ 
++def _script_read_page(result: ReadResult, resolved: str, end_line: int, max_bytes: int) -> dict[str, str | int]:
++    """Use only the exact, complete native page, not the numbered display view."""
++    if result.error:
++        raise ValueError(result.error)
++    exact = result._script_text
++    if exact is None or result.is_binary or result.truncated_lines:
++        raise ValueError("Bounded script reads require a complete native UTF-8 page.")
++    text = redact_sensitive_text(exact, force=True, file_read=True, secret_file=_is_secret_file_arg(resolved))
++    if len(text.encode("utf-8")) > max_bytes:
++        raise ValueError(f"Read budget: redacted page exceeds {max_bytes} UTF-8 bytes; lower limit.")
++    page: dict[str, str | int] = {"text": text}
++    if result.truncated:  # More complete lines exist beyond this page; no line was clamped.
++        page["next_offset"] = end_line + 1
++    return page
++
++
+ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
+     """Read a file with pagination and line numbers.
+ 
+@@ -665,6 +691,9 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT,
+         raw_offset = offset
+         offset, limit = normalize_read_pagination(offset, limit)
+         tail, limit = tail_request(raw_offset, limit)
++        script_limit = script_read_limit()
++        if script_limit is not None and tail is not None:
++            return tool_error("Bounded script reads do not support tail mode; use a positive line offset.")
+ 
+         # On the RAW model-supplied string, before any expanduser()/resolve():
+         # on Windows resolving \??\UNC\host\share already sends SMB auth (NTLM
+@@ -715,9 +744,10 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT,
+                 "Use vision_analyze for images, or terminal to inspect binary files.")
+ 
+         resolved_str = str(_resolved)
+-        cached_not_found = _check_not_found_cache("read", resolved_str, task_id)
+-        if cached_not_found is not None:
+-            return cached_not_found
++        if script_limit is None:
++            cached_not_found = _check_not_found_cache("read", resolved_str, task_id)
++            if cached_not_found is not None:
++                return cached_not_found
+         file_ops = _get_file_ops(task_id)
+         read_path = resolved_str if _file_ops_uses_host_paths(file_ops) else path
+         offset = tail_offset(file_ops, read_path, tail, offset)
+@@ -736,6 +766,15 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT,
+         offset, result = settle_tail(file_ops, read_path, tail, offset, limit,
+                                      file_ops.read_file(read_path, offset, limit))
+         dedup_key = (resolved_str, offset, limit)
++        if script_limit is not None:
++            end_line = min(offset + limit - 1, result.total_lines)
++            page = _script_read_page(result, resolved_str, end_line, script_limit)
++            _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
++                                    dedup_key, partial=(offset > 1) or result.truncated,
++                                    redacted=page["text"] != result._script_text, end_line=end_line,
++                                    total_lines=result.total_lines, version_before=version_before,
++                                    snapshot=result._snapshot)
++            return json.dumps(page, ensure_ascii=False)
+         result_dict = result.to_dict()
+ 
+         # Failed reads cannot establish whole-file knowledge.
+diff --git a/tools/file_tools_read_tracking.py b/tools/file_tools_read_tracking.py
+index d25c95a6e2c7cd3458d879841b9b5a812ed2ff02..9da059cd546181c0b4ee5372dd8ccb4f2a30f5b2 100644
+--- a/tools/file_tools_read_tracking.py
++++ b/tools/file_tools_read_tracking.py
+@@ -26,6 +26,7 @@ import os
+ import stat
+ import threading
+ import time
++from collections.abc import Iterator
+ 
+ from tools.file_state import _evict_oldest
+ from tools.file_tools_paths import _authoritative_workspace_root, _resolve_path_for_task
+@@ -202,6 +203,26 @@ def is_programmatic_read() -> bool:
+     return _programmatic_read.get()
+ 
+ 
++_script_read_limit: contextvars.ContextVar[int | None] = contextvars.ContextVar("script_read_limit", default=None)
++
++
++@contextlib.contextmanager
++def bounded_script_read(max_bytes: int) -> Iterator[None]:
++    """Request exact native text for a script without updating model dedup state."""
++    if max_bytes < 0:
++        raise ValueError("A script read byte limit cannot be negative.")
++    token = _script_read_limit.set(max_bytes)
++    try:
++        with programmatic_file_read():
++            yield
++    finally:
++        _script_read_limit.reset(token)
++
++
++def script_read_limit() -> int | None:
++    return _script_read_limit.get()
++
++
+ def _dedup_lookup(task_id: str, dedup_key: tuple) -> tuple[dict, object, bool]:
+     """``(task_data, cached_version, stub_eligible)`` for a read. Eligible means the model was
+     already served this region since the last compaction boundary (the summary may have dropped
+diff --git a/tools/registry.py b/tools/registry.py
+index 525cad5a0fb8c6fa5bd8b469da46c3050046d9db..fd3edf7dab6a41fcd010d18c8d61280762c04b36 100644
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -18,10 +18,13 @@ from dataclasses import dataclass
+ from contextlib import contextmanager
+ from contextvars import ContextVar, copy_context
+ from pathlib import Path
+-from typing import Callable, Dict, Iterable, List, Optional, Set
++from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set
+ 
+ from hermes_constants import hermes_home_key, normalize_scope
+ 
++if TYPE_CHECKING:
++    from agent.nested_tool_authority import _ToolOwner
++
+ logger = logging.getLogger(__name__)
+ 
+ _session_tool_scope = ContextVar("session_tool_scope", default=None)
+@@ -241,6 +244,7 @@ class ToolEntry:
+     # its own arguments and config. The executor floors its generic tool deadline by this so a
+     # tool's own timeout is the one that fires — see get_deadline_floor.
+     deadline_floor: Optional[Callable] = None
++    _nested_owner: "_ToolOwner | None" = None
+ 
+ 
+ class _PluginOverridePolicy:
+@@ -1080,6 +1084,9 @@ class ToolRegistry:
+         from tools.hosted_tool_policy import hosted_tool_refusal
+         if refusal := hosted_tool_refusal(name):  # deny-by-default in a hosted scope, before any handler
+             return tool_error(refusal)
++        from agent.nested_tool_authority import _claim_registry_execution, _registry_handler_authority
++
++        execution = _claim_registry_execution(self, name, scope)
+         entry = self.get_entry(name, scope=scope)
+         if not entry:
+             return tool_error(f"Unknown tool: {name}")
+@@ -1092,12 +1099,32 @@ class ToolRegistry:
+             # parent_agent, ...) are signature-inspected like hook payloads, so a narrow ``handle(args)``
+             # plugin handler is not broken by every field the dispatcher injects (#68318).
+             kwargs = _kwargs_accepted_by(entry.handler, kwargs)
++            veto = execution.veto if execution is not None else None
++            if veto is not None and (refusal := veto(entry)):
++                return tool_error(refusal)
+             if entry.is_async:
+                 from model_tools import _run_async
+-                result = _run_async(entry.handler(args, **kwargs))
++
++                with _registry_handler_authority(None, entry):
++                    coroutine = entry.handler(args, **kwargs)
++                if execution is None:
++                    result = _run_async(coroutine)
++                else:
++                    async def _invoke_async():
++                        if veto is not None and (refusal := veto(entry)):
++                            coroutine.close()
++                            return tool_error(refusal)
++                        with _registry_handler_authority(execution, entry):
++                            return await coroutine
++
++                    result = _run_async(_invoke_async())
+             else:
+-                result = entry.handler(args, **kwargs)
+-            return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
++                with _registry_handler_authority(execution, entry):
++                    result = entry.handler(args, **kwargs)
++            normalized = self._normalize_handler_result(name, result)
++            if execution is not None and execution.entry is entry:
++                execution.capture_read_page(normalized)
++            return flag_unknown_args(normalized, name, unknown, valid)
+         except Exception as e:
+             # exc_info already renders the exception, so keep the message copy bounded.
+             logger.exception("Tool %s dispatch error: %s", name, _bound_error_text(str(e)))
+diff --git a/website/docs/developer-guide/plugins/index.md b/website/docs/developer-guide/plugins/index.md
+index 1464bfa6f0961d4453f84e4a79bf10614a0f7b2c..c0cfe1679c2805493344b5c856658a75e1d118f1 100644
+--- a/website/docs/developer-guide/plugins/index.md
++++ b/website/docs/developer-guide/plugins/index.md
+@@ -1053,11 +1053,11 @@ def register(ctx):
+ 
+ **What `register()` does:**
+ - Called exactly once at startup
+-- `ctx.register_tool()` puts your tool in the registry — the model sees it immediately
++- `ctx.register_tool()` puts your tool in the registry; the active session's tool configuration and policies determine whether it is declared to the model
+ - `ctx.register_hook()` subscribes to lifecycle events
+ - `ctx.register_cli_command()` registers a CLI subcommand (e.g. `hermes my-plugin <subcommand>`)
+ - `ctx.register_command()` registers an in-session slash command (e.g. `/myplugin <args>` inside CLI / gateway chat) — see [Register slash commands](#register-slash-commands) below
+-- `ctx.dispatch_tool(name, arguments)` — call any other tool (built-in or from another plugin) with the parent agent's context (approvals, credentials, task_id) wired up automatically. Useful from slash-command handlers that need to invoke `terminal`, `read_file`, or any other tool as if the model had called it directly.
++- `ctx.dispatch_tool(name, arguments)` dispatches through the plugin's profile-scoped registry. It can pass the CLI parent agent to the handler, but it does not run the model tool-call pipeline. For guarded calls from a plugin tool handler, use [`ctx.dispatch_nested_tool()`](#dispatch-a-nested-tool-from-an-agent-tool-handler).
+ - `ctx.get_config()` / `ctx.set_config()` access only this plugin's settings namespace; `ctx.state` stores plugin-owned runtime data under the active profile.
+ - If this function crashes, the plugin is disabled but Hermes continues fine
+ 
+@@ -1078,7 +1078,7 @@ def register(ctx):
+     )
+ ```
+ 
+-The dispatched tool goes through the normal approval, redaction, and budget pipelines — it's a real tool invocation, not a shortcut around them.
++The dispatched handler still applies its own checks. Registry dispatch does not inherit the model pipeline's session admission, hooks, or guardrails.
+ 
+ ### Store settings and runtime state
+ 
+@@ -2217,6 +2217,24 @@ def register(ctx):
+ 
+ This is the public, stable interface for tool dispatch from plugin commands. Plugins should not reach into `ctx._cli_ref.agent` or similar private state.
+ 
++### Narrow tool visibility for a session
++
++- `ctx.register_tool_policy(callback)` registers a profile-local callback receiving `(session_id, candidate_names)`, where `candidate_names` is a `frozenset` of exact tool names. Return the names to keep: policies run in registration order and can only remove names, never add them. Return an empty set for unknown sessions or roles when your policy has no grant. A failing policy yields an empty projection. Decisions are evaluated against the current candidates, not cached across calls.
++- `ctx.project_tool_names(session_id, names)` applies those policies to the names you supply. `ctx.get_tool_catalog(session_id, *, enabled_toolsets=None, disabled_toolsets=None)` returns detached, uncollapsed schema dictionaries from the live session projection; it returns an empty list for a foreign profile or resolution failure. Schema discovery does not authorize or execute tools or spend tool-call quota.
++- On supported request paths, `ctx.register_tool_hint(tool_name, content)` appends literal text to the system prompt only when the request actually declares the exact tool, not when it is merely discoverable through search. Names must match `[A-Za-z0-9_-]{1,64}`. Hints must be nonblank UTF-8 text without NULs, at most 2,048 bytes each and 8,192 bytes total per profile (including separators in the total).
++
++Keep the registration handles for policies and hints. Call `handle.dispose()` to remove one registration early; plugin unload disposes its remaining registrations.
++
++### Dispatch a nested tool from an agent tool handler
++
++`ctx.dispatch_nested_tool(name, arguments)` takes an exact registered tool name and a JSON object of arguments and returns a JSON string. Call it only from this context's own live agent tool handler. Calls from slash commands, lifecycle hooks, another plugin's handler, or work deferred past the handler's lifetime are refused. There is no parent-agent override.
++
++Hermes checks the local target against live session grants and runs it through the agent's tool policy pipeline, including argument validation, middleware, pre/post hooks, applicable approvals and guardrails, and cancellation. A `pre_tool_call` approval request uses the stock approval gate; a denial does not run the target handler. MCP, provider-hosted and inline targets are not supported. Targets disallowed by hosted-scope policy, `execute_code`, and `cronjob_manage` are also refused. A refusal or cancellation is not automatically retried.
++
++Nested `pre_tool_call` and `post_tool_call` events identify the exact target in `tool_name` and correlate the attempt with its own `tool_call_id`. Hermes supplies `root_tool_call_id` for the outermost call; use it only to group quota charges (for example, once per reading script), not to authorize dispatch or reuse an approval. Direct calls do not carry that nested root field, and nested attempts do not add separate transcript entries.
++
++Nested `read_file` keeps the standard access checks and returns redacted UTF-8 `text` and `next_offset` when more lines remain (plus `_warning` when applicable). Pages are limited to 65,536 UTF-8 bytes and the total returned text to 1,048,576 bytes per root execution. A page that cannot fit returns an error rather than partial text; request fewer lines if a smaller page can fit. Nested reads do not populate the model's read deduplication state, and direct `read_file` output is unchanged.
++
+ ### Act from inside a hook (profile + tools)
+ 
+ `ctx._cli_ref` is only populated in an **interactive CLI** session. It is `None` in the gateway, in non-interactive `hermes chat -q` runs, and in **kanban-spawned worker sessions** — so any plugin logic that reaches through `_cli_ref` silently no-ops in exactly those contexts. Two stable, session-agnostic APIs cover what hooks actually need:
