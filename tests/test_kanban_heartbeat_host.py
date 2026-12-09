@@ -7,6 +7,7 @@ Put the chosen host and its dependencies on PYTHONPATH; run without network.
 # pyright: reportMissingImports=false
 
 import asyncio
+import importlib
 import json
 import os
 import sqlite3
@@ -26,6 +27,19 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute('CREATE TABLE outbox (route TEXT, content TEXT, writer INTEGER)')
     db.execute('INSERT INTO outbox VALUES (?, ?, ?)', (*sys.argv[2:], os.getpid()))
 """
+
+
+def gateway_wait():
+    """The blocking approval wait: ``tools/approval_gateway_wait`` on older hosts, ``approval.gateway_wait`` after the move."""
+    for name in ("approval.gateway_wait", "tools.approval_gateway_wait"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        wait = getattr(module, "_await_gateway_decision", None)
+        if wait is not None:
+            return wait
+    raise ImportError("this host exposes no blocking gateway approval wait")
 
 
 async def until(predicate):
@@ -96,7 +110,7 @@ class HeartbeatHostContract(unittest.IsolatedAsyncioTestCase):
                 await self.release.wait()
                 self.finished.set()
             if event.text == "hold for human approval":
-                from tools.approval_gateway_wait import _await_gateway_decision
+                _await_gateway_decision = gateway_wait()
 
                 loop = asyncio.get_running_loop()
                 self.approval_outcome = await asyncio.to_thread(

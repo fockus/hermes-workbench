@@ -402,7 +402,8 @@ class HeartbeatSilence(unittest.TestCase):
         self.run_tick(31)
         sent = []
         self.serve(path, minutes=31, send=lambda **kw: sent.append(kw["content"]) or True)
-        ctx = SimpleNamespace(_manager=self.manager(), plugin_id="heartbeat")
+        # Delivery also answers open questions; obligations are off here, so the plugin reads no config.
+        ctx = SimpleNamespace(_manager=self.manager(), plugin_id="heartbeat", get_config=lambda key: None)
         store = Store(path)
         event = SimpleNamespace(text=sent[0], internal=False, message_id='["plugin","heartbeat","exact-owner","id"]')
         tokens = set_session_vars(session_key=binding.route, session_id=binding.owner_session,
